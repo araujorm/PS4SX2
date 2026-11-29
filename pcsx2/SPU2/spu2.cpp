@@ -274,7 +274,14 @@ void SPU2::Reset(bool psxmode)
 	UpdateSampleRate();
 #if defined(PCSX2_PS4_SPU2_THREAD)
 	if (mixer_thread)
+	{
+		// A system reset puts the IOP clock back near zero (cpuReset runs before
+		// hwReset). The mixer thread ignores backward clock jumps, so restarting it
+		// from the old lClocks left it idle (no sound after "Reset game"); the
+		// inline TimeUpdate recovered through its sanity check instead.
+		lClocks = psxRegs.cycle;
 		SPU2Thread::Start(lClocks);
+	}
 #endif
 }
 
@@ -543,7 +550,14 @@ s32 SPU2freeze(FreezeAction mode, freezeData* data)
 			SPU2Thread::Stop();
 			const s32 result = SPU2Savestate::ThawIt(spud);
 			if (mixer_thread)
+			{
+				// The mixer thread ignores backward IOP clock jumps, so a state whose
+				// lClocks is out of step with the restored IOP clock (saved while the
+				// mixer was stalled after a reset) would leave it silent. In a sound
+				// state the two are already within one sample of each other.
+				lClocks = psxRegs.cycle;
 				SPU2Thread::Start(lClocks);
+			}
 			return result;
 #else
 			return SPU2Savestate::ThawIt(spud);

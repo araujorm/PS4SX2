@@ -309,6 +309,17 @@ namespace
 				pthread_mutex_unlock(&s_mutex);
 				break;
 			}
+			// Shutting down without a connection: drop what is left instead of
+			// retrying the server once per queued entry (3 s connect timeout plus
+			// up to 10 s backoff each), which blocked Stop() and left the PS4 on a
+			// black screen after "return to main menu" / "exit application".
+			if (s_stopping && !s_connected)
+			{
+				s_dropped += s_count;
+				s_count = 0;
+				pthread_mutex_unlock(&s_mutex);
+				break;
+			}
 			Entry entry = s_queue[s_head];
 			s_head = (s_head + 1) % kCapacity;
 			--s_count;
@@ -329,11 +340,21 @@ namespace
 					{
 						// still count as dropped after failed reconnect
 					}
-					// Backoff
-					struct timespec ts{};
-					ts.tv_sec = reconnect_ms / 1000;
-					ts.tv_nsec = (reconnect_ms % 1000) * 1000000L;
-					nanosleep(&ts, nullptr);
+					// Backoff, woken early by Stop() (it signals s_ready).
+					{
+						struct timeval now{};
+						gettimeofday(&now, nullptr);
+						const long long deadline_us = static_cast<long long>(now.tv_sec) * 1000000LL + now.tv_usec +
+							static_cast<long long>(reconnect_ms) * 1000LL;
+						struct timespec deadline{};
+						deadline.tv_sec = static_cast<time_t>(deadline_us / 1000000LL);
+						deadline.tv_nsec = static_cast<long>((deadline_us % 1000000LL) * 1000LL);
+						pthread_mutex_lock(&s_mutex);
+						int wait_rc = 0;
+						while (!s_stopping && wait_rc == 0)
+							wait_rc = pthread_cond_timedwait(&s_ready, &s_mutex, &deadline);
+						pthread_mutex_unlock(&s_mutex);
+					}
 					reconnect_ms = std::min(reconnect_ms * 2, kReconnectMaxMs);
 
 					// Put entry back if it's important, else drop

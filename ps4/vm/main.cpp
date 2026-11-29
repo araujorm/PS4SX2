@@ -147,6 +147,7 @@ static bool s_game_show_performance_overlay = true;
 static u32 s_game_menu_direction = 0;
 static double s_game_menu_next_repeat = 0.0;
 static std::atomic<bool> s_return_to_main_menu{false};
+static double s_last_quit_check = 0.0;
 static Common::Timer s_run_timer;
 static double s_last_log = -5.0;
 static double s_last_input = -1.0;
@@ -385,6 +386,24 @@ void VMHostPoll()
 			elapsed, cpuRegs.pc, psxRegs.pc, MTGS::GetCurrentVsyncQueueSize());
 		PS4ProbeLogger::LogStatus();
 	}
+	// Remote clean exit for unattended tests: /data/PS4SX2/quit-request (written over
+	// FTP) closes the game and the app the same way as "Exit application".
+	if (elapsed - s_last_quit_check >= 1.0)
+	{
+		s_last_quit_check = elapsed;
+		if (access("/data/PS4SX2/quit-request", F_OK) == 0)
+		{
+			unlink("/data/PS4SX2/quit-request");
+			ProbeLog("VM stop request: exit application (/data/PS4SX2/quit-request)\n");
+			if (s_game_menu_open)
+			{
+				s_game_menu_open = false;
+				PS4GameMenu::SetInGameMenu(false, 0);
+			}
+			VMManager::SetState(VMState::Stopping);
+			return;
+		}
+	}
 	OrbisPadData buttons{};
 	const bool pad_read = s_pad >= 0 && scePadReadState(s_pad, &buttons) == 0 && buttons.connected;
 	if (!pad_read)
@@ -480,11 +499,27 @@ void VMHostPoll()
 		PS4GameMenu::SetInGameMenu(false, 0);
 		if (!cancel && s_game_menu_selection == 4)
 		{
+			// Save state to slot 1 (/data/PS4SX2/sstates), compressed on a worker thread.
+			ProbeLog("Emulator menu: save state to slot 1\n");
+			VMManager::SaveStateToSlot(1, true, [](const std::string& error) {
+				ProbeLog("Save state slot 1 FAILED: %s\n", error.c_str());
+			});
+			VMManager::SetPaused(false);
+		}
+		else if (!cancel && s_game_menu_selection == 5)
+		{
+			Error error;
+			const bool loaded = VMManager::LoadStateFromSlot(1, false, &error);
+			ProbeLog("Emulator menu: load state from slot 1: %s\n", loaded ? "ok" : error.GetDescription().c_str());
+			VMManager::SetPaused(false);
+		}
+		else if (!cancel && s_game_menu_selection == 6)
+		{
 			s_return_to_main_menu.store(true, std::memory_order_release);
 			ProbeLog("VM stop request: return to main menu\n");
 			VMManager::SetState(VMState::Stopping);
 		}
-		else if (!cancel && s_game_menu_selection == 5)
+		else if (!cancel && s_game_menu_selection == 7)
 		{
 			ProbeLog("VM stop request: exit application\n");
 			VMManager::SetState(VMState::Stopping);
@@ -518,9 +553,9 @@ void VMHostPoll()
 		{
 			s_game_menu_next_repeat = elapsed + (navigation == s_game_menu_direction ? 0.12 : 0.35);
 			if (navigation == ORBIS_PAD_BUTTON_UP)
-				s_game_menu_selection = s_game_menu_selection == 0 ? 5 : s_game_menu_selection - 1;
+				s_game_menu_selection = s_game_menu_selection == 0 ? 7 : s_game_menu_selection - 1;
 			else if (navigation == ORBIS_PAD_BUTTON_DOWN)
-				s_game_menu_selection = (s_game_menu_selection + 1) % 6;
+				s_game_menu_selection = (s_game_menu_selection + 1) % 8;
 			else if (s_game_menu_selection == 1 || s_game_menu_selection == 2 || s_game_menu_selection == 3)
 			{
 				const int delta = navigation == ORBIS_PAD_BUTTON_LEFT ? -1 : 1;
@@ -897,6 +932,12 @@ static void* RunVM(void*)
 		ProbeLog("Disc selection: mounting %s\n", boot.filename.c_str());
 	}
 	boot.fast_boot = fast_boot;
+	// Opt-in for unattended tests: start the game from save state slot 1.
+	if (access("/data/PS4SX2/vm-autoload-state", F_OK) == 0 && !boot.filename.empty())
+	{
+		boot.state_index = 1;
+		ProbeLog("Boot: loading save state slot 1 (/data/PS4SX2/vm-autoload-state)\n");
+	}
 	ProbeLog("Fast boot: %s (PS1 always uses full BIOS boot; PS2 override: /data/PS4SX2/vm-no-fast-boot)\n", fast_boot ? "enabled" : "disabled");
 	Error error;
 	if (s_use_vulkan_selector)

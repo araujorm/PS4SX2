@@ -35,6 +35,7 @@
 #include <sys/stat.h>
 #include <utility>
 #include <vector>
+#include <unistd.h>
 
 extern void ProbeLog(const char* format, ...);
 
@@ -735,9 +736,21 @@ namespace PS4GameMenu
 		// Library refreshes now begin a serialized cover queue. The UI remains
 		// responsive while each native HTTPS request completes in its own thread.
 		pump_library_cover();
+		double next_quit_check = 0.0;
 		for (;;)
 		{
 			const double now = timer.GetTimeSeconds();
+			// Remote clean exit for unattended tests (written over FTP, see main.cpp).
+			if (now >= next_quit_check)
+			{
+				next_quit_check = now + 1.0;
+				if (access("/data/PS4SX2/quit-request", F_OK) == 0)
+				{
+					unlink("/data/PS4SX2/quit-request");
+					ProbeLog("Game library: exit requested by /data/PS4SX2/quit-request\n");
+					break;
+				}
+			}
 			if (library_cover.Collect())
 			{
 				for (Item& item : library)
@@ -1161,12 +1174,15 @@ namespace PS4GameMenu
 			char performance_label[96];
 			std::snprintf(performance_label, sizeof(performance_label), "Performance overlay:  < %s >",
 				show_performance_overlay ? "On" : "Off");
-			const char* labels[] = {"Resume game", resolution, aspect_label, performance_label, "Return to main menu", "Exit application"};
+			const char* labels[] = {"Resume game", resolution, aspect_label, performance_label, "Save state", "Load state",
+				"Return to main menu", "Exit application"};
 			const char* descriptions[] = {
 				"Continue emulation from the current frame",
 				"Increase internal rendering quality for this session",
 				"Choose the display shape used by the GS renderer",
 				"Show or hide FPS, speed and timing indicators",
+				"Save the game as it is now to slot 1, then resume",
+				"Go back to the state saved in slot 1",
 				"Close the VM and reopen the PS4SX2 game library",
 				"Close the VM and exit PS4SX2"};
 			const auto draw_option_icon = [&](unsigned row, float cx, float cy, bool selected) {
@@ -1194,7 +1210,17 @@ namespace PS4GameMenu
 					draw->AddLine(point(cx - 9, cy), point(cx + 9, cy), icon_line, 2 * scale);
 					draw->AddCircle(point(cx, cy), 4 * scale, icon_line, 16, 2 * scale);
 				}
-				else if (row == 4)
+				else if (row == 4 || row == 5)
+				{
+					// Save: arrow down into a tray. Load: arrow up out of it.
+					draw->AddLine(point(cx - 13, cy + 12), point(cx + 13, cy + 12), icon_line, 3 * scale);
+					draw->AddLine(point(cx, cy - 13), point(cx, cy + 5), icon_line, 3 * scale);
+					const float tip = row == 4 ? 5.0f : -13.0f;   // arrow head end of the shaft
+					const float back = row == 4 ? -7.0f : 7.0f;   // head wings point away from the tip
+					draw->AddLine(point(cx, cy + tip), point(cx - 7, cy + tip + back), icon_line, 3 * scale);
+					draw->AddLine(point(cx, cy + tip), point(cx + 7, cy + tip + back), icon_line, 3 * scale);
+				}
+				else if (row == 6)
 				{
 					draw->AddLine(point(cx - 12, cy), point(cx + 10, cy), icon_line, 3 * scale);
 					draw->AddLine(point(cx - 12, cy), point(cx - 2, cy - 9), icon_line, 3 * scale);
@@ -1206,25 +1232,25 @@ namespace PS4GameMenu
 					draw->AddLine(point(cx + 10, cy - 12), point(cx - 10, cy + 12), icon_line, 3 * scale);
 				}
 			};
-			for (unsigned row = 0; row < 6; row++)
+			for (unsigned row = 0; row < 8; row++)
 			{
-				const float y = 206.0f + row * 84.0f;
+				const float y = 200.0f + row * 68.0f;
 				const bool selected = selected_row == row;
-				draw->AddRectFilled(point(112, y), point(1808, y + 82),
+				draw->AddRectFilled(point(112, y), point(1808, y + 64),
 					selected ? IM_COL32(20, 77, 125, 255) : IM_COL32(11, 33, 52, 255), 10.0f * scale);
 				if (selected)
-					draw->AddRect(point(112, y), point(1808, y + 82), accent, 10.0f * scale, 2.0f * scale, 0);
-				draw_option_icon(row, 168, y + 41, selected);
-				draw->AddText(font, 26.0f * scale, point(226, y + 19), white, labels[row]);
-				draw->AddText(font, 16.0f * scale, point(226, y + 53), muted, descriptions[row]);
+					draw->AddRect(point(112, y), point(1808, y + 64), accent, 10.0f * scale, 2.0f * scale, 0);
+				draw_option_icon(row, 168, y + 32, selected);
+				draw->AddText(font, 24.0f * scale, point(226, y + 8), white, labels[row]);
+				draw->AddText(font, 16.0f * scale, point(226, y + 40), muted, descriptions[row]);
 				if (row == 1 || row == 2 || row == 3)
-					draw->AddText(font, 20.0f * scale, point(1580, y + 29), selected ? white : muted,
+					draw->AddText(font, 20.0f * scale, point(1580, y + 21), selected ? white : muted,
 						row == 1 ? "ADJUST" : (row == 2 ? "SELECT" : "TOGGLE"));
 			}
 			char hint[128];
 			std::snprintf(hint, sizeof(hint), "Left/Right: change value   |   Resolution range: 1x-%ux", max_upscale);
-		draw->AddText(font, 17.0f * scale, point(138, 756), muted, hint);
-		draw->AddText(font, 17.0f * scale, point(138, 786), muted, "3x and above is experimental and intended for PS4 Pro only.");
+		draw->AddText(font, 17.0f * scale, point(138, 760), muted, hint);
+		draw->AddText(font, 17.0f * scale, point(138, 788), muted, "3x and above is experimental and intended for PS4 Pro only.");
 		draw->AddText(font, 17.0f * scale, point(138, 816), muted, "Up/Down: select   Left/Right: change   X: confirm   Circle: resume");
 			image("controle_x", 1480, 904, 30, 30);
 			draw->AddText(font, 20.0f * scale, point(1524, 909), white, "Confirm");

@@ -955,12 +955,37 @@ static void* RunVM(void*)
 	// 70 ms buffer with 35 ms sequences avoids audio buffer underruns (input_short)
 	// while keeping speech and sound effects responsive and glitch-free.
 	// Needs proper testing across games on the console.
+	// PS4 (2026-11-29): 100 ms buffer, 50/20/16 ms stretch. Chosen by ear on a RoboJam
+	// mini-game running at ~82%: the previous 70/35/15/8 sounded choppy, 60 ms
+	// sequences made voices metallic; this keeps speech closest to normal.
 	const bool legacy_audio = access("/data/PS4SX2/vm-audio-legacy-stretch", F_OK) == 0;
-	settings->SetIntValue("SPU2/Output", "BufferMS", legacy_audio ? 50 : 70);
-	settings->SetIntValue("SPU2/Output", "StretchSequenceLengthMS", legacy_audio ? 30 : 35);
-	settings->SetIntValue("SPU2/Output", "StretchSeekWindowMS", legacy_audio ? 20 : 15);
-	settings->SetIntValue("SPU2/Output", "StretchOverlapMS", legacy_audio ? 10 : 8);
+	settings->SetIntValue("SPU2/Output", "BufferMS", legacy_audio ? 50 : 100);
+	settings->SetIntValue("SPU2/Output", "StretchSequenceLengthMS", legacy_audio ? 30 : 50);
+	settings->SetIntValue("SPU2/Output", "StretchSeekWindowMS", legacy_audio ? 20 : 20);
+	settings->SetIntValue("SPU2/Output", "StretchOverlapMS", legacy_audio ? 10 : 16);
 	settings->SetBoolValue("SPU2/Output", "StretchUseQuickSeek", false);
+	// Opt-in tuning for slowed audio: /data/PS4SX2/vm-audio-stretch holds four numbers,
+	// "buffer_ms sequence_ms seekwindow_ms overlap_ms" (e.g. "100 60 25 12"). At 80-85%
+	// speed the default 35 ms sequences can sound choppy; longer ones splice less often.
+	if (FILE* f = std::fopen("/data/PS4SX2/vm-audio-stretch", "r"))
+	{
+		int buffer_ms = 0, sequence_ms = 0, seek_ms = 0, overlap_ms = 0;
+		const int read = std::fscanf(f, "%d %d %d %d", &buffer_ms, &sequence_ms, &seek_ms, &overlap_ms);
+		std::fclose(f);
+		if (read == 4 && buffer_ms >= 20 && buffer_ms <= 500 && sequence_ms >= 10 && sequence_ms <= 200 &&
+			seek_ms >= 5 && seek_ms <= 100 && overlap_ms >= 2 && overlap_ms <= 50)
+		{
+			settings->SetIntValue("SPU2/Output", "BufferMS", buffer_ms);
+			settings->SetIntValue("SPU2/Output", "StretchSequenceLengthMS", sequence_ms);
+			settings->SetIntValue("SPU2/Output", "StretchSeekWindowMS", seek_ms);
+			settings->SetIntValue("SPU2/Output", "StretchOverlapMS", overlap_ms);
+			ProbeLog("Audio stretch: buffer=%d ms sequence=%d ms seek=%d ms overlap=%d ms (vm-audio-stretch)\n",
+				buffer_ms, sequence_ms, seek_ms, overlap_ms);
+		}
+		else
+			ProbeLog("Audio stretch: /data/PS4SX2/vm-audio-stretch ignored: needs 4 numbers \"buffer sequence seek overlap\" "
+				"(20-500, 10-200, 5-100, 2-50 ms)\n");
+	}
 	settings->SetIntValue("SPU2/Output", "StandardVolume", 100);
 	settings->SetBoolValue("SPU2/Output", "OutputMuted", false);
 	ProbeLog("PS4 audio configuration: %s (stereo PCM16 48 kHz, main port, explicit 0 dB; disable with /data/PS4SX2/vm-no-audio)\n",

@@ -16,6 +16,15 @@
 // and writes stay synchronized.  Warning: the debug stack is VERY slow.
 //#define RINGBUF_DEBUG_STACK
 
+// PS4 boot log: GS->EE downloads by area (MTGS.cpp, logged by HostVM.cpp).
+struct PS4ReadbackArea
+{
+	u64 bitbltbuf, trxpos, trxreg;
+	u32 qwc;
+	u64 count, late;
+};
+extern PS4ReadbackArea g_ps4_readback_areas[16];
+
 namespace MTGS
 {
 	using AsyncCallType = std::function<void()>;

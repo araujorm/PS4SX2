@@ -13,6 +13,7 @@
 #include "Host.h"
 #include "IconsFontAwesome.h"
 #include "VMManager.h"
+#include "Counters.h"
 #include "OrbisEEProf.h"
 
 #include "common/FPControl.h"
@@ -372,6 +373,10 @@ void MTGS::PostVsyncStart(bool registers_written)
 // its queue: in Dog's Life two such downloads a frame kept the EE ~430 ms/s idle.
 // The first occurrence of each download is synchronous, as before.
 bool g_ps4_readback_lag = false;
+// vm-gs-readback-exact (read once a second by ps4/vm/main.cpp): GS base pointers (SBP, hex)
+// whose downloads always take the exact path while late downloads are on.
+u32 g_ps4_readback_exact_sbp[8];
+u32 g_ps4_readback_exact_count;
 unsigned long long g_ps4_readback_lag_hits, g_ps4_readback_lag_misses, g_ps4_readback_lag_bypass;
 namespace
 {
@@ -379,6 +384,9 @@ namespace
 	{
 		u64 bitbltbuf, trxpos, trxreg;
 		u32 qwc;
+		u32 generation;           // copies from an older generation are stale
+		u32 last_vsync;           // g_FrameCount at the last download of this area
+		u32 streak;               // downloads in a row, each within kPS4LagMaxVsyncGap of the last
 		std::mutex lock;          // guards front (EE reads, GS swaps)
 		std::vector<u8> front;    // latest completed download
 		std::vector<u8> back;     // GS thread only
@@ -386,19 +394,68 @@ namespace
 	// Entries live until the process exits: queued GS callbacks may still point at them.
 	std::deque<PS4LagReadback> s_ps4_lag_entries;
 	constexpr size_t kPS4LagMaxEntries = 32;
+	// Each download gets the most recent copy of the same area and size: keying copies by
+	// their order within a vsync was tried and made the dog flicker, as the game draws at a
+	// varying rate (25-50 fps) against 50 vsyncs a second.
+	u32 s_ps4_lag_generation = 1;
+	// Only downloads repeated every frame get the late copy: an area must have been
+	// downloaded kPS4LagMinStreak times in a row, each within kPS4LagMaxVsyncGap vsyncs of
+	// the last. Short bursts are exact: Dog's Life's save-screen photo reads its 256x256
+	// picture 4 times within a few frames, and late copies left it black.
+	constexpr u32 kPS4LagMaxVsyncGap = 8;
+	constexpr u32 kPS4LagMinStreak = 16;
+}
+
+// Every GS->EE download by area (boot log, HostVM.cpp): the first 16 distinct areas seen,
+// with how many were downloaded and how many got the late copy. EE thread writes only.
+PS4ReadbackArea g_ps4_readback_areas[16];
+
+static void PS4CountReadback(u64 bb, u64 pos, u64 reg, u32 qwc, bool late)
+{
+	for (PS4ReadbackArea& a : g_ps4_readback_areas)
+	{
+		if (a.count == 0 && a.qwc == 0)
+		{
+			a.bitbltbuf = bb;
+			a.trxpos = pos;
+			a.trxreg = reg;
+			a.qwc = qwc;
+		}
+		if (a.bitbltbuf == bb && a.trxpos == pos && a.trxreg == reg && a.qwc == qwc)
+		{
+			a.count++;
+			if (late)
+				a.late++;
+			return;
+		}
+	}
+}
+
+// Called after a savestate load and a reset: every remembered copy is stale.
+void PS4ReadbackLagInvalidate()
+{
+	s_ps4_lag_generation++;
 }
 #endif
 
 void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 {
 #if defined(PCSX2_PS4_VM_BOOT)
+	const u64 count_late_before = g_ps4_readback_lag_hits;
+	ScopedGuard count_readback([qwc, count_late_before]() {
+		PS4CountReadback(vif1.BITBLTBUF._u64, vif1.TRXPOS._u64, vif1.TRXREG._u64, qwc,
+			g_ps4_readback_lag_hits != count_late_before);
+	});
 	if (g_ps4_readback_lag && GSIsHardwareRenderer() &&
 		EmuConfig.GS.HWDownloadMode < GSHardwareDownloadMode::Unsynchronized)
 	{
 		const u64 bb = vif1.BITBLTBUF._u64, pos = vif1.TRXPOS._u64, reg = vif1.TRXREG._u64;
-		if (qwc == 0 || qwc != vif1.GSLastDownloadSize || qwc > 65536)
+		bool exact_area = false;
+		for (u32 i = 0; i < g_ps4_readback_exact_count && i < 8; i++)
+			exact_area |= (bb & 0x3fff) == g_ps4_readback_exact_sbp[i];
+		if (qwc == 0 || qwc != vif1.GSLastDownloadSize || qwc > 65536 || exact_area)
 		{
-			g_ps4_readback_lag_bypass++; // partial or odd-sized download: exact path below
+			g_ps4_readback_lag_bypass++; // partial, odd-sized or listed download: exact path below
 		}
 		else
 		{
@@ -410,6 +467,27 @@ void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 					entry = &e;
 					break;
 				}
+			}
+			const u32 now = g_FrameCount;
+			if (entry)
+			{
+				entry->streak = (now - entry->last_vsync) <= kPS4LagMaxVsyncGap ? entry->streak + 1 : 0;
+				entry->last_vsync = now;
+			}
+			if (entry && (entry->generation != s_ps4_lag_generation || entry->streak < kPS4LagMinStreak))
+			{
+				// Stale after a load/reset, or not yet downloaded every frame: exact download,
+				// then refresh this copy. WaitGS also runs any refresh of this copy still
+				// queued on the GS thread first, so front ends up holding the exact data.
+				SendPointerPacket(Command::InitAndReadFIFO, qwc, mem);
+				WaitGS(false, false, false);
+				{
+					std::lock_guard<std::mutex> guard(entry->lock);
+					entry->front.assign(mem, mem + static_cast<size_t>(qwc) * 16);
+				}
+				entry->generation = s_ps4_lag_generation;
+				g_ps4_readback_lag_misses++;
+				return;
 			}
 			if (entry)
 			{
@@ -437,6 +515,9 @@ void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 				e.trxpos = pos;
 				e.trxreg = reg;
 				e.qwc = qwc;
+				e.generation = s_ps4_lag_generation;
+				e.last_vsync = now;
+				e.streak = 0;
 				e.front.assign(mem, mem + static_cast<size_t>(qwc) * 16);
 			}
 			return;

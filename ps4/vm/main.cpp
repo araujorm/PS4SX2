@@ -68,6 +68,8 @@ extern std::atomic<u32> g_orbis_rec_compiles, g_orbis_rec_discards, g_orbis_rec_
 extern bool g_ps4_vtlb_register_cache;
 extern bool g_ps4_vtlb_bulk_register_cache;
 extern bool g_ps4_skip_smc_checks;
+extern bool g_ps4_readback_lag, g_ps4_intc_spin_skip, g_ps4_iop_idle_skip;
+void PS4ReadbackLagInvalidate();
 extern bool g_ps4_bytecopy_fusion;
 extern std::atomic<int> g_orbis_waitloop_ext;
 extern u64 g_ps4_vtlb_cached_quad_reads, g_ps4_vtlb_cached_writes;
@@ -496,6 +498,59 @@ void VMHostPoll()
 	if (elapsed - s_last_quit_check >= 1.0)
 	{
 		s_last_quit_check = elapsed;
+		// Speed markers that can be switched over FTP while a game runs.
+		{
+			const bool lag = access("/data/PS4SX2/vm-gs-readback-lag", F_OK) == 0;
+			if (lag != g_ps4_readback_lag)
+			{
+				if (lag)
+					PS4ReadbackLagInvalidate();
+				g_ps4_readback_lag = lag;
+				ProbeLog("GS readbacks one download late: %s (switched while running)\n", lag ? "on" : "off");
+			}
+			{
+				// vm-gs-readback-exact: up to 8 GS base pointers (SBP, hex, as the boot log's
+				// "GS readback area" lines print them) whose downloads stay exact.
+				extern u32 g_ps4_readback_exact_sbp[8];
+				extern u32 g_ps4_readback_exact_count;
+				u32 sbp[8] = {};
+				u32 n = 0;
+				if (FILE* f = fopen("/data/PS4SX2/vm-gs-readback-exact", "r"))
+				{
+					unsigned int v;
+					while (n < 8 && fscanf(f, "%x", &v) == 1)
+						sbp[n++] = v & 0x3fff;
+					fclose(f);
+				}
+				bool changed = n != g_ps4_readback_exact_count;
+				for (u32 i = 0; i < n && !changed; i++)
+					changed = sbp[i] != g_ps4_readback_exact_sbp[i];
+				if (changed)
+				{
+					g_ps4_readback_exact_count = 0;
+					for (u32 i = 0; i < n; i++)
+						g_ps4_readback_exact_sbp[i] = sbp[i];
+					g_ps4_readback_exact_count = n;
+					char list[80] = "";
+					int len = 0;
+					for (u32 i = 0; i < n && len >= 0 && len < static_cast<int>(sizeof(list)); i++)
+						len += snprintf(list + len, sizeof(list) - len, " %04x", sbp[i]);
+					ProbeLog("GS readbacks always exact for SBP:%s\n", n ? list : " none");
+				}
+			}
+			const bool spin = access("/data/PS4SX2/vm-intc-spin-skip", F_OK) == 0;
+			if (spin != g_ps4_intc_spin_skip)
+			{
+				g_ps4_intc_spin_skip = spin;
+				ProbeLog("EE EnableIntc/DisableIntc spin skip: %s (switched while running)\n", spin ? "on" : "off");
+			}
+			const bool idle = access("/data/PS4SX2/vm-iop-idle-skip", F_OK) == 0;
+			if (idle != g_ps4_iop_idle_skip)
+			{
+				g_ps4_iop_idle_skip = idle;
+				ProbeLog("IOP idle-loop skip: %s (switched while running)\n", idle ? "on" : "off");
+			}
+		}
 		if (access("/data/PS4SX2/quit-request", F_OK) == 0)
 		{
 			unlink("/data/PS4SX2/quit-request");
@@ -835,12 +890,14 @@ static void* RunVM(void*)
 	const bool disable_shader_cache = access("/data/PS4SX2/vm-no-shader-cache", F_OK) == 0;
 	settings->SetBoolValue("EmuCore/GS", "DisableShaderCache", disable_shader_cache);
 	{
-		extern bool g_ps4_intc_spin_skip;
+		g_ps4_iop_idle_skip = access("/data/PS4SX2/vm-iop-idle-skip", F_OK) == 0;
+		ProbeLog("IOP idle-loop skip: %s\n", g_ps4_iop_idle_skip ? "on (vm-iop-idle-skip)" : "off");
+	}
+	{
 		g_ps4_intc_spin_skip = access("/data/PS4SX2/vm-intc-spin-skip", F_OK) == 0;
 		ProbeLog("EE EnableIntc/DisableIntc spin skip: %s\n", g_ps4_intc_spin_skip ? "on (vm-intc-spin-skip)" : "off");
 	}
 	{
-		extern bool g_ps4_readback_lag;
 		g_ps4_readback_lag = access("/data/PS4SX2/vm-gs-readback-lag", F_OK) == 0;
 		ProbeLog("GS readbacks one download late: %s\n", g_ps4_readback_lag ? "on (vm-gs-readback-lag)" : "off");
 	}

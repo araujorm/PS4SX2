@@ -952,13 +952,15 @@ static __fi void PS4YieldFastForward()
 // one of these syscalls comes from the same address 64 times in a row, each within 4096
 // cycles of the previous, it is treated as a wait and the EE clock jumps to the next
 // event, like the idle-yield skip. Calls from elsewhere or further apart reset the count.
-static u32 s_ps4_intc_pc[4];
-static u64 s_ps4_intc_cycle[4];
-static u32 s_ps4_intc_repeats[4];
+// PollSema (0x45) loops are handled the same way (Dog's Life's language menu polls a
+// semaphore in a loop around SignalSema).
+static u32 s_ps4_intc_pc[5];
+static u64 s_ps4_intc_cycle[5];
+static u32 s_ps4_intc_repeats[5];
 
 static __fi void PS4IntcSpinFastForward(u8 call)
 {
-	const u32 slot = call - 0x14;
+	const u32 slot = call == 0x45 ? 4 : call - 0x14;
 	const u64 now = cpuRegs.cycle;
 	if (s_ps4_intc_pc[slot] == cpuRegs.pc && (now - s_ps4_intc_cycle[slot]) < 4096)
 	{
@@ -1013,7 +1015,7 @@ void SYSCALL()
 #if defined(PCSX2_PS4_VM_BOOT)
 	if (call == 0x2b && g_ps4_yield_fast_forward)
 		PS4YieldFastForward();
-	else if (call >= 0x14 && call <= 0x17 && g_ps4_intc_spin_skip)
+	else if (((call >= 0x14 && call <= 0x17) || call == 0x45) && g_ps4_intc_spin_skip)
 		PS4IntcSpinFastForward(call);
 #endif
 

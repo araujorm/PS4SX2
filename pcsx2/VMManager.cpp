@@ -89,6 +89,10 @@ extern "C" void orbis_stage(const char* stage) __attribute__((weak));
 #include "common/Darwin/DarwinMisc.h"
 #endif
 
+#if defined(PCSX2_PS4_VM_BOOT)
+void PS4ReadbackLagInvalidate(); // MTGS.cpp
+#endif
+
 namespace VMManager
 {
 	static void SetDefaultLoggingSettings(SettingsInterface& si);
@@ -1886,6 +1890,9 @@ void VMManager::Reset()
 	}
 
 	ResetFrameLimiter();
+#if defined(PCSX2_PS4_VM_BOOT)
+	PS4ReadbackLagInvalidate(); // late GS readback copies predate the reset
+#endif
 
 	// If we were paused, state won't be resetting, so don't flip back to running.
 	if (s_state.load(std::memory_order_acquire) == VMState::Resetting)
@@ -1984,6 +1991,9 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 		return false;
 
 	Host::OnSaveStateLoaded(filename, true);
+#if defined(PCSX2_PS4_VM_BOOT)
+	PS4ReadbackLagInvalidate(); // late GS readback copies predate the loaded state
+#endif
 	if (g_InputRecording.isActive())
 	{
 		g_InputRecording.handleLoadingSavestate();

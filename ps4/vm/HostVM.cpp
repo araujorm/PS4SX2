@@ -27,13 +27,17 @@
 #include <pthread.h>
 #include <atomic>
 // Defined in pcsx2/R5900.cpp and pcsx2/IopCounters.cpp (PS4 EE thread split).
-extern std::atomic<u64> g_ps4_iop_exec_ticks, g_ps4_iop_event_ticks, g_ps4_spu2_ticks, g_ps4_usb_ticks;
+extern std::atomic<u64> g_ps4_spu2_ticks, g_ps4_usb_ticks;
+extern unsigned long long g_ps4_iop_exec_ticks, g_ps4_iop_event_ticks, g_ps4_iop_runs, g_ps4_iop_idle_skips;
+extern u32 g_ps4_iop_pc_runs[131072];
 extern unsigned long long g_orbis_ee_waitvu_ticks, g_orbis_ee_vuring_ticks;
 extern unsigned long long g_orbis_ee_waitgs_ticks, g_orbis_ee_stall_ticks, g_orbis_ee_vsyncq_ticks;
 extern unsigned long long g_orbis_ee_throttle_ticks;
 extern unsigned long long g_ps4_dmaint_calls[32], g_ps4_dmaint_sampled_ticks[32];
 extern unsigned long long g_ps4_vif1_cmd_calls[128], g_ps4_vif1_cmd_sampled_ticks[128];
 extern unsigned long long g_ps4_vif1_transfers, g_ps4_vif1_transfer_words;
+extern u32 g_ps4_iop_pc_ticks[131072];
+extern u32 iopMemRead32(u32 mem);
 extern unsigned long long g_ps4_readback_lag_hits, g_ps4_readback_lag_misses, g_ps4_readback_lag_bypass;
 // Defined in pcsx2/R5900OpcodeImpl.cpp (idle-yield fast-forward).
 extern std::atomic<u64> g_ps4_yield_skips, g_ps4_yield_skipped_cycles;
@@ -299,10 +303,19 @@ void Host::OnPerformanceMetricsUpdated()
 		auto ms = [per_s](std::atomic<u64>& ticks) {
 			return Common::Timer::ConvertValueToMilliseconds(ticks.exchange(0, std::memory_order_relaxed)) * per_s;
 		};
-		const double iop_exec = ms(g_ps4_iop_exec_ticks), iop_event = ms(g_ps4_iop_event_ticks);
+		static const double split_tsc_ms = 1000.0 / static_cast<double>(sceKernelGetTscFrequency());
+		static unsigned long long ie_last, iv_last, ir_last, is_last;
+		const double iop_exec = static_cast<double>(g_ps4_iop_exec_ticks - ie_last) * split_tsc_ms * per_s;
+		const double iop_event = static_cast<double>(g_ps4_iop_event_ticks - iv_last) * split_tsc_ms * per_s;
+		const double iop_runs = static_cast<double>(g_ps4_iop_runs - ir_last) * per_s;
+		const double iop_skips = static_cast<double>(g_ps4_iop_idle_skips - is_last) * per_s;
+		ie_last = g_ps4_iop_exec_ticks;
+		iv_last = g_ps4_iop_event_ticks;
+		ir_last = g_ps4_iop_runs;
+		is_last = g_ps4_iop_idle_skips;
 		const double spu2 = ms(g_ps4_spu2_ticks), usb = ms(g_ps4_usb_ticks);
-		ProbeLog("EE thread split ms_per_s: IOP_exec=%.1f IOP_events=%.1f (of which SPU2=%.1f USB=%.1f)\n",
-			iop_exec, iop_event, spu2, usb);
+		ProbeLog("EE thread split ms_per_s: IOP_exec=%.1f IOP_events=%.1f (of which SPU2=%.1f USB=%.1f) IOP_runs_per_s=%.0f IOP_idle_skips_per_s=%.0f\n",
+			iop_exec, iop_event, spu2, usb, iop_runs, iop_skips);
 		{
 			// DMAC interrupt handlers and EE-side waits on the VU1/GS threads (TSC ticks).
 			static const double tsc_ms = 1000.0 / static_cast<double>(sceKernelGetTscFrequency());
@@ -377,6 +390,64 @@ void Host::OnPerformanceMetricsUpdated()
 				lb_last = g_ps4_readback_lag_bypass;
 				if (lag_hits + lag_misses + lag_bypass > 0)
 					ProbeLog("GS readback lag per_s: late=%.0f first=%.0f exact_partial=%.0f\n", lag_hits, lag_misses, lag_bypass);
+				static u64 ra_count_last[16], ra_late_last[16];
+				for (int i = 0; i < 16; i++)
+				{
+					const PS4ReadbackArea& a = g_ps4_readback_areas[i];
+					const u64 count = a.count, late = a.late;
+					const double count_s = static_cast<double>(count - ra_count_last[i]) * per_s;
+					const double late_s = static_cast<double>(late - ra_late_last[i]) * per_s;
+					ra_count_last[i] = count;
+					ra_late_last[i] = late;
+					if (count_s <= 0.0)
+						continue;
+					ProbeLog("GS readback area %d: sbp=%04x sbw=%u spsm=%02x x=%u y=%u w=%u h=%u qwc=%u per_s=%.1f late_per_s=%.1f total=%llu\n", i,
+						static_cast<u32>(a.bitbltbuf & 0x3fff), static_cast<u32>((a.bitbltbuf >> 16) & 0x3f),
+						static_cast<u32>((a.bitbltbuf >> 24) & 0x3f), static_cast<u32>(a.trxpos & 0x7ff),
+						static_cast<u32>((a.trxpos >> 16) & 0x7ff), static_cast<u32>(a.trxreg & 0xfff),
+						static_cast<u32>((a.trxreg >> 32) & 0xfff), a.qwc, count_s, late_s,
+						static_cast<unsigned long long>(count));
+				}
+			}
+			{
+				// IOP hot spots: top 5 16-byte blocks (IOP RAM offset) by time, with the code around them.
+				u32 top_t[5] = {}, top_b[5] = {};
+				unsigned long long total = 0;
+				static u32 pc_runs[131072];
+				for (u32 b = 0; b < 131072; b++)
+				{
+					const u32 v = g_ps4_iop_pc_ticks[b];
+					pc_runs[b] = g_ps4_iop_pc_runs[b];
+					g_ps4_iop_pc_runs[b] = 0;
+					if (!v)
+						continue;
+					g_ps4_iop_pc_ticks[b] = 0;
+					total += v;
+					for (int i = 0; i < 5; i++)
+					{
+						if (v > top_t[i])
+						{
+							for (int j = 4; j > i; j--)
+							{
+								top_t[j] = top_t[j - 1];
+								top_b[j] = top_b[j - 1];
+							}
+							top_t[i] = v;
+							top_b[i] = b;
+							break;
+						}
+					}
+				}
+				for (int i = 0; i < 5 && top_t[i] && total; i++)
+				{
+					const u32 a = top_b[i] << 4;
+					const u32 c = a >= 16 ? a - 16 : a;
+					ProbeLog("IOP hot %d: pc=%08x ms_per_s=%.1f share=%.1f%% runs_per_s=%.0f code@%08x=%08x %08x %08x %08x %08x %08x %08x %08x\n", i, a,
+						static_cast<double>(top_t[i]) * 16.0 * tsc_ms * per_s, 100.0 * top_t[i] / static_cast<double>(total),
+						static_cast<double>(pc_runs[top_b[i]]) * per_s, c,
+						iopMemRead32(c), iopMemRead32(c + 4), iopMemRead32(c + 8), iopMemRead32(c + 12),
+						iopMemRead32(c + 16), iopMemRead32(c + 20), iopMemRead32(c + 24), iopMemRead32(c + 28));
+				}
 			}
 		}
 		ProbeLog("EE idle-yield fast-forward: skips_per_s=%.0f skipped_ee_cycles_per_s=%.0f\n",

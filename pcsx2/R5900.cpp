@@ -10,6 +10,8 @@
 #include "ps2/BiosTools.h"
 #include "R5900.h"
 #include "R3000A.h"
+#include "IopMem.h"
+#include "IopHw.h"
 #include "ps2/pgif.h" // pgif init
 #include "VUmicro.h"
 #include "COP0.h"
@@ -43,9 +45,30 @@
 #if defined(PCSX2_PS4_VM_BOOT)
 #include "common/Timer.h"
 #include <atomic>
-// Host time spent running IOP code and IOP events on the EE thread, logged by HostVM.cpp.
-std::atomic<u64> g_ps4_iop_exec_ticks{0};
-std::atomic<u64> g_ps4_iop_event_ticks{0};
+// Host time spent running IOP code and IOP events on the EE thread, logged by HostVM.cpp,
+// in TSC ticks: clock_gettime here ran several times per EE event test.
+unsigned long long g_ps4_iop_exec_ticks, g_ps4_iop_event_ticks;
+unsigned long long g_ps4_iop_runs, g_ps4_iop_idle_skips;
+// IOP hot spots for the boot log (HostVM.cpp): time of each IOP ExecuteBlock run credited
+// to the 16-byte block the IOP stopped in (psxRegs.pc after the run), as TSC/16, and runs.
+u32 g_ps4_iop_pc_ticks[131072];
+u32 g_ps4_iop_pc_runs[131072];
+// vm-iop-idle-skip: while the IOP sits in a jump-to-itself idle loop, the EE advances its
+// clock directly instead of entering the IOP recompiler, as the recompiler's own wait-loop
+// fast-forward would (iR3000A.cpp iPsxBranchTest), when no IOP event falls inside the slice.
+bool g_ps4_iop_idle_skip = false;
+namespace
+{
+	u32 s_ps4_iop_idle_pc = 0xffffffffu;
+
+	bool PS4IopAtIdleLoop()
+	{
+		const u32 pc = psxRegs.pc;
+		const u32 op = iopMemRead32(pc);
+		const bool self_jump = op == (0x08000000u | ((pc & 0x0ffffffcu) >> 2)) || op == 0x1000ffffu;
+		return self_jump && iopMemRead32(pc + 4) == 0;
+	}
+}
 #endif
 
 using namespace R5900;	// for R5900 disasm tools
@@ -491,9 +514,31 @@ __fi void _cpuEventTest_Shared()
 		//	Console.WriteLn( " IOP ahead by: %d cycles", -EEsCycle );
 
 #if defined(PCSX2_PS4_VM_BOOT)
-		const Common::Timer::Value iop_t0 = Common::Timer::GetCurrentValue();
-		EEsCycle = psxCpu->ExecuteBlock(EEsCycle);
-		g_ps4_iop_exec_ticks.fetch_add(Common::Timer::GetCurrentValue() - iop_t0, std::memory_order_relaxed);
+		const unsigned long long iop_tsc0 = __builtin_ia32_rdtsc();
+		bool skipped = false;
+		if (g_ps4_iop_idle_skip && psxRegs.pc == s_ps4_iop_idle_pc && EmuConfig.Speedhacks.WaitLoop &&
+			!(psxHu32(HW_ICFG) & (1 << 3)))
+		{
+			const u64 delta = (static_cast<u64>(EEsCycle) + 7) >> 3;
+			if (psxRegs.cycle + delta < psxRegs.iopNextEventCycle)
+			{
+				psxRegs.cycle += delta;
+				EEsCycle -= static_cast<s32>(delta << 3);
+				skipped = true;
+				g_ps4_iop_idle_skips++;
+			}
+		}
+		if (!skipped)
+		{
+			EEsCycle = psxCpu->ExecuteBlock(EEsCycle);
+			s_ps4_iop_idle_pc = (g_ps4_iop_idle_skip && PS4IopAtIdleLoop()) ? psxRegs.pc : 0xffffffffu;
+		}
+		const unsigned long long iop_dt = __builtin_ia32_rdtsc() - iop_tsc0;
+		const u32 bucket = (psxRegs.pc >> 4) & 131071;
+		g_ps4_iop_pc_ticks[bucket] += static_cast<u32>(iop_dt >> 4);
+		g_ps4_iop_pc_runs[bucket]++;
+		g_ps4_iop_runs++;
+		g_ps4_iop_exec_ticks += iop_dt;
 #else
 		EEsCycle = psxCpu->ExecuteBlock(EEsCycle);
 #endif
@@ -502,9 +547,9 @@ __fi void _cpuEventTest_Shared()
 	}
 
 #if defined(PCSX2_PS4_VM_BOOT)
-	const Common::Timer::Value iop_ev_t0 = Common::Timer::GetCurrentValue();
+	const unsigned long long iop_ev_t0 = __builtin_ia32_rdtsc();
 	iopEventTest();
-	g_ps4_iop_event_ticks.fetch_add(Common::Timer::GetCurrentValue() - iop_ev_t0, std::memory_order_relaxed);
+	g_ps4_iop_event_ticks += __builtin_ia32_rdtsc() - iop_ev_t0;
 #else
 	iopEventTest();
 #endif

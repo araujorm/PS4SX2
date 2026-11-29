@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include <deque>
+#include <mutex>
+#include <vector>
 #include "GS.h"
 #include "OrbisEEDiag.h" // vk-285-100
 #include "Gif_Unit.h"
@@ -360,8 +363,86 @@ void MTGS::PostVsyncStart(bool registers_written)
 	}
 }
 
+#if defined(PCSX2_PS4_VM_BOOT)
+// Opt-in (/data/PS4SX2/vm-gs-readback-lag, set by main.cpp): GS->EE downloads served one
+// readback late. A download the game has done before (same BITBLTBUF/TRXPOS/TRXREG and
+// size, read in one piece) gets the result of the previous identical download at once,
+// and the new download is queued on the GS thread at the same point of its command
+// stream, refreshing the copy for next time. The EE no longer waits for the GS to drain
+// its queue: in Dog's Life two such downloads a frame kept the EE ~430 ms/s idle.
+// The first occurrence of each download is synchronous, as before.
+bool g_ps4_readback_lag = false;
+unsigned long long g_ps4_readback_lag_hits, g_ps4_readback_lag_misses, g_ps4_readback_lag_bypass;
+namespace
+{
+	struct PS4LagReadback
+	{
+		u64 bitbltbuf, trxpos, trxreg;
+		u32 qwc;
+		std::mutex lock;          // guards front (EE reads, GS swaps)
+		std::vector<u8> front;    // latest completed download
+		std::vector<u8> back;     // GS thread only
+	};
+	// Entries live until the process exits: queued GS callbacks may still point at them.
+	std::deque<PS4LagReadback> s_ps4_lag_entries;
+	constexpr size_t kPS4LagMaxEntries = 32;
+}
+#endif
+
 void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 {
+#if defined(PCSX2_PS4_VM_BOOT)
+	if (g_ps4_readback_lag && GSIsHardwareRenderer() &&
+		EmuConfig.GS.HWDownloadMode < GSHardwareDownloadMode::Unsynchronized)
+	{
+		const u64 bb = vif1.BITBLTBUF._u64, pos = vif1.TRXPOS._u64, reg = vif1.TRXREG._u64;
+		if (qwc == 0 || qwc != vif1.GSLastDownloadSize || qwc > 65536)
+		{
+			g_ps4_readback_lag_bypass++; // partial or odd-sized download: exact path below
+		}
+		else
+		{
+			PS4LagReadback* entry = nullptr;
+			for (PS4LagReadback& e : s_ps4_lag_entries)
+			{
+				if (e.bitbltbuf == bb && e.trxpos == pos && e.trxreg == reg && e.qwc == qwc)
+				{
+					entry = &e;
+					break;
+				}
+			}
+			if (entry)
+			{
+				{
+					std::lock_guard<std::mutex> guard(entry->lock);
+					std::memcpy(mem, entry->front.data(), static_cast<size_t>(qwc) * 16);
+				}
+				RunOnGSThread([entry]() {
+					entry->back.resize(static_cast<size_t>(entry->qwc) * 16);
+					GSInitAndReadFIFO(entry->back.data(), entry->qwc);
+					std::lock_guard<std::mutex> guard(entry->lock);
+					entry->front.swap(entry->back);
+				});
+				g_ps4_readback_lag_hits++;
+				return;
+			}
+			// First time: exact synchronous download, then remember it.
+			SendPointerPacket(Command::InitAndReadFIFO, qwc, mem);
+			WaitGS(false, false, false);
+			g_ps4_readback_lag_misses++;
+			if (s_ps4_lag_entries.size() < kPS4LagMaxEntries)
+			{
+				PS4LagReadback& e = s_ps4_lag_entries.emplace_back();
+				e.bitbltbuf = bb;
+				e.trxpos = pos;
+				e.trxreg = reg;
+				e.qwc = qwc;
+				e.front.assign(mem, mem + static_cast<size_t>(qwc) * 16);
+			}
+			return;
+		}
+	}
+#endif
 	if (EmuConfig.GS.HWDownloadMode >= GSHardwareDownloadMode::Unsynchronized && GSIsHardwareRenderer())
 	{
 		if (EmuConfig.GS.HWDownloadMode == GSHardwareDownloadMode::Unsynchronized)

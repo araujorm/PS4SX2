@@ -34,8 +34,10 @@ extern unsigned long long g_orbis_ee_throttle_ticks;
 extern unsigned long long g_ps4_dmaint_calls[32], g_ps4_dmaint_sampled_ticks[32];
 extern unsigned long long g_ps4_vif1_cmd_calls[128], g_ps4_vif1_cmd_sampled_ticks[128];
 extern unsigned long long g_ps4_vif1_transfers, g_ps4_vif1_transfer_words;
+extern unsigned long long g_ps4_readback_lag_hits, g_ps4_readback_lag_misses, g_ps4_readback_lag_bypass;
 // Defined in pcsx2/R5900OpcodeImpl.cpp (idle-yield fast-forward).
 extern std::atomic<u64> g_ps4_yield_skips, g_ps4_yield_skipped_cycles;
+extern std::atomic<u64> g_ps4_intc_spin_skips, g_ps4_intc_spin_skipped_cycles;
 
 // (AI-assisted) CPU work is queued to the thread that owns VMManager and its memory.
 static pthread_t s_cpu_thread;
@@ -366,11 +368,23 @@ void Host::OnPerformanceMetricsUpdated()
 					calls[best] = 0;
 				}
 				ProbeLog("%s\n", vl);
+				static unsigned long long lh_last, lm_last, lb_last;
+				const double lag_hits = static_cast<double>(g_ps4_readback_lag_hits - lh_last) * per_s;
+				const double lag_misses = static_cast<double>(g_ps4_readback_lag_misses - lm_last) * per_s;
+				const double lag_bypass = static_cast<double>(g_ps4_readback_lag_bypass - lb_last) * per_s;
+				lh_last = g_ps4_readback_lag_hits;
+				lm_last = g_ps4_readback_lag_misses;
+				lb_last = g_ps4_readback_lag_bypass;
+				if (lag_hits + lag_misses + lag_bypass > 0)
+					ProbeLog("GS readback lag per_s: late=%.0f first=%.0f exact_partial=%.0f\n", lag_hits, lag_misses, lag_bypass);
 			}
 		}
 		ProbeLog("EE idle-yield fast-forward: skips_per_s=%.0f skipped_ee_cycles_per_s=%.0f\n",
 			g_ps4_yield_skips.exchange(0, std::memory_order_relaxed) * per_s,
 			g_ps4_yield_skipped_cycles.exchange(0, std::memory_order_relaxed) * per_s);
+		ProbeLog("EE intc-spin fast-forward: skips_per_s=%.0f skipped_ee_cycles_per_s=%.0f\n",
+			g_ps4_intc_spin_skips.exchange(0, std::memory_order_relaxed) * per_s,
+			g_ps4_intc_spin_skipped_cycles.exchange(0, std::memory_order_relaxed) * per_s);
 	}
 	BuzzUsbPS4::LogStats(profile_interval);
 	SPU2Thread::LogStats(profile_interval);

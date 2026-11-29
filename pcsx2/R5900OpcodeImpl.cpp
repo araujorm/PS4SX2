@@ -254,6 +254,10 @@ static int __Deci2Call(int call, u32 *addr)
 bool g_ps4_yield_fast_forward = true;
 std::atomic<u64> g_ps4_yield_skips{0};
 std::atomic<u64> g_ps4_yield_skipped_cycles{0};
+// Opt-in (/data/PS4SX2/vm-intc-spin-skip): see PS4IntcSpinFastForward below.
+bool g_ps4_intc_spin_skip = false;
+std::atomic<u64> g_ps4_intc_spin_skips{0};
+std::atomic<u64> g_ps4_intc_spin_skipped_cycles{0};
 #endif
 
 namespace R5900 {
@@ -941,6 +945,39 @@ static __fi void PS4YieldFastForward()
 }
 #endif
 
+#if defined(PCSX2_PS4_VM_BOOT)
+// Busy-waits built from EnableIntc/DisableIntc (and EnableDmac/DisableDmac) around a flag
+// check: Dog's Life spends over half of its EE time in such a loop while playing, the
+// same two syscalls from the same two places tens of thousands of times a second. When
+// one of these syscalls comes from the same address 64 times in a row, each within 4096
+// cycles of the previous, it is treated as a wait and the EE clock jumps to the next
+// event, like the idle-yield skip. Calls from elsewhere or further apart reset the count.
+static u32 s_ps4_intc_pc[4];
+static u64 s_ps4_intc_cycle[4];
+static u32 s_ps4_intc_repeats[4];
+
+static __fi void PS4IntcSpinFastForward(u8 call)
+{
+	const u32 slot = call - 0x14;
+	const u64 now = cpuRegs.cycle;
+	if (s_ps4_intc_pc[slot] == cpuRegs.pc && (now - s_ps4_intc_cycle[slot]) < 4096)
+	{
+		if (++s_ps4_intc_repeats[slot] >= 64 && cpuRegs.nextEventCycle > now && (now - cpuRegs.lastEventCycle) > 8)
+		{
+			g_ps4_intc_spin_skipped_cycles.fetch_add(cpuRegs.nextEventCycle - now, std::memory_order_relaxed);
+			g_ps4_intc_spin_skips.fetch_add(1, std::memory_order_relaxed);
+			cpuRegs.cycle = cpuRegs.nextEventCycle;
+		}
+	}
+	else
+	{
+		s_ps4_intc_pc[slot] = cpuRegs.pc;
+		s_ps4_intc_repeats[slot] = 0;
+	}
+	s_ps4_intc_cycle[slot] = cpuRegs.cycle;
+}
+#endif
+
 void SYSCALL()
 {
 #if !defined(PCSX2_PS4_CORE_PROBE)
@@ -976,6 +1013,8 @@ void SYSCALL()
 #if defined(PCSX2_PS4_VM_BOOT)
 	if (call == 0x2b && g_ps4_yield_fast_forward)
 		PS4YieldFastForward();
+	else if (call >= 0x14 && call <= 0x17 && g_ps4_intc_spin_skip)
+		PS4IntcSpinFastForward(call);
 #endif
 
 	switch (static_cast<Syscall>(call))

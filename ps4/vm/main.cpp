@@ -834,6 +834,16 @@ static void* RunVM(void*)
 	settings->SetFloatValue("EmuCore/GS", "upscale_multiplier", 1.0f);
 	const bool disable_shader_cache = access("/data/PS4SX2/vm-no-shader-cache", F_OK) == 0;
 	settings->SetBoolValue("EmuCore/GS", "DisableShaderCache", disable_shader_cache);
+	{
+		extern bool g_ps4_intc_spin_skip;
+		g_ps4_intc_spin_skip = access("/data/PS4SX2/vm-intc-spin-skip", F_OK) == 0;
+		ProbeLog("EE EnableIntc/DisableIntc spin skip: %s\n", g_ps4_intc_spin_skip ? "on (vm-intc-spin-skip)" : "off");
+	}
+	{
+		extern bool g_ps4_readback_lag;
+		g_ps4_readback_lag = access("/data/PS4SX2/vm-gs-readback-lag", F_OK) == 0;
+		ProbeLog("GS readbacks one download late: %s\n", g_ps4_readback_lag ? "on (vm-gs-readback-lag)" : "off");
+	}
 	// Opt-in MTVU tunables from the PS5 port (pcsx2/MTVU.cpp), never set on PS4 before:
 	// - vm-mtvu-batch: VIF1 transfers wake the VU1 thread once at their end instead of once
 	//   per packet (~1M VIF1 transfers/s in RoboJam's mini-games).

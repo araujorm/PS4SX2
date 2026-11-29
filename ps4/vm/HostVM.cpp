@@ -32,6 +32,8 @@ extern unsigned long long g_orbis_ee_waitvu_ticks, g_orbis_ee_vuring_ticks;
 extern unsigned long long g_orbis_ee_waitgs_ticks, g_orbis_ee_stall_ticks, g_orbis_ee_vsyncq_ticks;
 extern unsigned long long g_orbis_ee_throttle_ticks;
 extern unsigned long long g_ps4_dmaint_calls[32], g_ps4_dmaint_sampled_ticks[32];
+extern unsigned long long g_ps4_vif1_cmd_calls[128], g_ps4_vif1_cmd_sampled_ticks[128];
+extern unsigned long long g_ps4_vif1_transfers, g_ps4_vif1_transfer_words;
 // Defined in pcsx2/R5900OpcodeImpl.cpp (idle-yield fast-forward).
 extern std::atomic<u64> g_ps4_yield_skips, g_ps4_yield_skipped_cycles;
 
@@ -333,6 +335,38 @@ void Host::OnPerformanceMetricsUpdated()
 					len += snprintf(line + len, sizeof(line) - len, " %s=%.1f(%.0f)", names[i], ms_s, calls_s);
 			}
 			ProbeLog("%s\n", line);
+			{
+				// VIF1 commands handled through the table: top 6 by estimated time
+				// (sampled 1 in 64), with calls per second; plus transfer sizes.
+				static unsigned long long vc_last[128], vt_last[128], tr_last, tw_last;
+				double est[128], calls[128];
+				for (int c = 0; c < 128; c++)
+				{
+					est[c] = static_cast<double>(g_ps4_vif1_cmd_sampled_ticks[c] - vt_last[c]) * 64.0 * tsc_ms * per_s;
+					calls[c] = static_cast<double>(g_ps4_vif1_cmd_calls[c] - vc_last[c]) * per_s;
+					vt_last[c] = g_ps4_vif1_cmd_sampled_ticks[c];
+					vc_last[c] = g_ps4_vif1_cmd_calls[c];
+				}
+				const double transfers = static_cast<double>(g_ps4_vif1_transfers - tr_last) * per_s;
+				const double words = static_cast<double>(g_ps4_vif1_transfer_words - tw_last) * per_s;
+				tr_last = g_ps4_vif1_transfers;
+				tw_last = g_ps4_vif1_transfer_words;
+				char vl[512];
+				int vn = snprintf(vl, sizeof(vl), "VIF1 commands ms_per_s(calls_per_s): transfers_per_s=%.0f avg_words=%.1f |",
+					transfers, transfers > 0 ? words / transfers : 0.0);
+				for (int k = 0; k < 6; k++)
+				{
+					int best = -1;
+					for (int c = 0; c < 128; c++)
+						if (calls[c] > 0 && (best < 0 || est[c] > est[best]))
+							best = c;
+					if (best < 0 || vn <= 0 || vn >= static_cast<int>(sizeof(vl)))
+						break;
+					vn += snprintf(vl + vn, sizeof(vl) - vn, " %02x=%.1f(%.0f)", best, est[best], calls[best]);
+					calls[best] = 0;
+				}
+				ProbeLog("%s\n", vl);
+			}
 		}
 		ProbeLog("EE idle-yield fast-forward: skips_per_s=%.0f skipped_ee_cycles_per_s=%.0f\n",
 			g_ps4_yield_skips.exchange(0, std::memory_order_relaxed) * per_s,

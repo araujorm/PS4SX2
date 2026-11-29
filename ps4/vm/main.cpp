@@ -834,6 +834,29 @@ static void* RunVM(void*)
 	settings->SetFloatValue("EmuCore/GS", "upscale_multiplier", 1.0f);
 	const bool disable_shader_cache = access("/data/PS4SX2/vm-no-shader-cache", F_OK) == 0;
 	settings->SetBoolValue("EmuCore/GS", "DisableShaderCache", disable_shader_cache);
+	// Opt-in MTVU tunables from the PS5 port (pcsx2/MTVU.cpp), never set on PS4 before:
+	// - vm-mtvu-batch: VIF1 transfers wake the VU1 thread once at their end instead of once
+	//   per packet (~1M VIF1 transfers/s in RoboJam's mini-games).
+	// - vm-mtvu-ring-kb: file holding the EE->VU1 ring length in KB (256..16384, default
+	//   16384); a shorter lap keeps the ring in the caches.
+	{
+		extern std::atomic<int> g_orbis_mtvu_batch;
+		extern std::atomic<u32> g_orbis_mtvu_ring_kb;
+		const bool batch = access("/data/PS4SX2/vm-mtvu-batch", F_OK) == 0;
+		g_orbis_mtvu_batch.store(batch ? 1 : 0, std::memory_order_relaxed);
+		unsigned ring_kb = 16384;
+		if (FILE* f = std::fopen("/data/PS4SX2/vm-mtvu-ring-kb", "r"))
+		{
+			unsigned value = 0;
+			if (std::fscanf(f, "%u", &value) == 1 && value >= 256 && value <= 16384)
+				ring_kb = value;
+			else
+				ProbeLog("MTVU: /data/PS4SX2/vm-mtvu-ring-kb must hold a number 256..16384; using 16384\n");
+			std::fclose(f);
+		}
+		g_orbis_mtvu_ring_kb.store(ring_kb, std::memory_order_relaxed);
+		ProbeLog("MTVU: kick batching %s, ring %u KB\n", batch ? "on (vm-mtvu-batch)" : "off", ring_kb);
+	}
 	// Opt-in deinterlacing mode (default Automatic, which picks motion-adaptive for
 	// field-rendered games and can shimmer on blinking lights). First marker found wins.
 	{

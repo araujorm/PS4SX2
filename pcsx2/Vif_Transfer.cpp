@@ -11,6 +11,13 @@
 // VifCode Transfer Interpreter (Vif0/Vif1)
 //------------------------------------------------------------------
 
+#if defined(PCSX2_PS4_VM_BOOT)
+// VIF1 command profile for the boot log (HostVM.cpp): handler calls per command code,
+// one call in 64 timed with the TSC; and VIF1 transfers with the words they carried.
+unsigned long long g_ps4_vif1_cmd_calls[128], g_ps4_vif1_cmd_sampled_ticks[128];
+unsigned long long g_ps4_vif1_transfers, g_ps4_vif1_transfer_words;
+#endif
+
 // Interprets packet
 _vifT void vifTransferLoop(u32* &data) {
 	vifStruct& vifX = GetVifX;
@@ -112,6 +119,21 @@ _vifT void vifTransferLoop(u32* &data) {
 			}
 		}
 
+#if defined(PCSX2_PS4_VM_BOOT)
+		if (idx)
+		{
+			const u32 code = vifX.cmd & 0x7f;
+			if ((++g_ps4_vif1_cmd_calls[code] & 63) == 0)
+			{
+				const unsigned long long t0 = __builtin_ia32_rdtsc();
+				ret = vifCmdHandler[idx][code](vifX.pass, data);
+				g_ps4_vif1_cmd_sampled_ticks[code] += __builtin_ia32_rdtsc() - t0;
+			}
+			else
+				ret = vifCmdHandler[idx][code](vifX.pass, data);
+		}
+		else
+#endif
 		ret = vifCmdHandler[idx][vifX.cmd & 0x7f](vifX.pass, data);
 		data   += ret;
 		pSize  -= ret;
@@ -145,6 +167,13 @@ _vifT static __fi bool vifTransfer(u32 *data, int size, bool TTE) {
 	int transferred = vifX.irqoffset.enabled ? vifX.irqoffset.value : 0;
 
 	vifX.vifpacketsize = size;
+#if defined(PCSX2_PS4_VM_BOOT)
+	if (idx)
+	{
+		g_ps4_vif1_transfers++;
+		g_ps4_vif1_transfer_words += static_cast<unsigned>(size);
+	}
+#endif
 	vifTransferLoop<idx>(data);
 
 	transferred += size - vifX.vifpacketsize;

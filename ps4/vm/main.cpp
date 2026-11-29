@@ -148,6 +148,8 @@ static u32 s_game_menu_direction = 0;
 static double s_game_menu_next_repeat = 0.0;
 static std::atomic<bool> s_return_to_main_menu{false};
 static double s_last_quit_check = 0.0;
+// "Delete saved state" needs X twice: the first press arms it, moving away disarms.
+static bool s_delete_state_armed = false;
 static Common::Timer s_run_timer;
 static double s_last_log = -5.0;
 static double s_last_input = -1.0;
@@ -240,10 +242,21 @@ static void ReadGameResolution()
 		MTGS::WaitGS(false, false, false);
 }
 
+static std::string SlotOneStatePath(bool backup = false)
+{
+	return VMManager::GetSaveStateFileName(VMManager::GetDiscSerial().c_str(), VMManager::GetDiscCRC(), 1, backup);
+}
+
+static bool HasSlotOneState()
+{
+	const std::string path = SlotOneStatePath();
+	return !path.empty() && FileSystem::FileExists(path.c_str());
+}
+
 static void PublishGameMenu()
 {
 	PS4GameMenu::SetInGameMenu(s_game_menu_open, s_game_menu_selection, s_game_upscale, s_max_game_upscale,
-		s_game_aspect, s_game_show_performance_overlay);
+		s_game_aspect, s_game_show_performance_overlay, HasSlotOneState(), s_delete_state_armed);
 }
 
 namespace ImGuiManager
@@ -256,7 +269,99 @@ static void ApplyPerformanceOverlay()
 	const bool visible = s_game_show_performance_overlay;
 	MTGS::RunOnGSThread([visible]() { ImGuiManager::SetPerformanceHUDVisible(visible); });
 	MTGS::WaitGS(false, false, false);
-	ProbeLog("Performance overlay: %s (session only)\n", visible ? "shown" : "hidden");
+	ProbeLog("Performance overlay: %s\n", visible ? "shown" : "hidden");
+}
+
+// Emulator-menu choices (internal resolution, aspect ratio, performance overlay) are
+// remembered per game in /data/PS4SX2/menu-settings/<serial>.txt and applied when the
+// game starts. Format: one "key=value" per line (upscale, aspect, overlay).
+static constexpr const char* kMenuSettingsDir = "/data/PS4SX2/menu-settings";
+
+static std::string MenuSettingsPath()
+{
+	std::string serial = VMManager::GetDiscSerial();
+	if (serial.empty())
+		serial = "bios";
+	return std::string(kMenuSettingsDir) + "/" + serial + ".txt";
+}
+
+static void SaveMenuSettings()
+{
+	mkdir(kMenuSettingsDir, 0777);
+	const std::string path = MenuSettingsPath();
+	FILE* f = std::fopen(path.c_str(), "w");
+	if (!f)
+	{
+		ProbeLog("Menu settings: cannot write %s (errno %d)\n", path.c_str(), errno);
+		return;
+	}
+	std::fprintf(f, "upscale=%u\naspect=%u\noverlay=%d\n", s_game_upscale, s_game_aspect, s_game_show_performance_overlay ? 1 : 0);
+	const bool ok = std::fclose(f) == 0;
+	ProbeLog("Menu settings: %s %s (upscale=%u aspect=%u overlay=%d)\n", ok ? "saved" : "FAILED to save", path.c_str(),
+		s_game_upscale, s_game_aspect, s_game_show_performance_overlay ? 1 : 0);
+}
+
+static void ApplyGameAspect(unsigned aspect);
+static void ApplyPerformanceOverlay();
+
+// Menu choices also go into the base settings layer: anything that reloads settings
+// (loading a save state, for one) rebuilds EmuConfig from the layers and would
+// otherwise fall back to the 1x set at boot.
+static void StoreUpscaleInBaseSettings(unsigned upscale)
+{
+	Host::SetBaseFloatSettingValue("EmuCore/GS", "upscale_multiplier", static_cast<float>(upscale));
+}
+
+static void StoreAspectInBaseSettings(unsigned aspect)
+{
+	Host::SetBaseStringSettingValue("EmuCore/GS", "AspectRatio",
+		Pcsx2Config::GSOptions::AspectRatioNames[std::clamp(aspect, 0u, 4u)]);
+}
+
+// Called once the game is running (serial known): restores this game's menu choices.
+static void LoadMenuSettings()
+{
+	const std::string path = MenuSettingsPath();
+	FILE* f = std::fopen(path.c_str(), "r");
+	if (!f)
+	{
+		ProbeLog("Menu settings: none saved for this game (%s)\n", path.c_str());
+		return;
+	}
+	unsigned upscale = 0, aspect = 99;
+	int overlay = -1;
+	char line[64];
+	while (std::fgets(line, sizeof(line), f))
+	{
+		unsigned value = 0;
+		if (std::sscanf(line, "upscale=%u", &value) == 1)
+			upscale = value;
+		else if (std::sscanf(line, "aspect=%u", &value) == 1)
+			aspect = value;
+		else if (std::sscanf(line, "overlay=%u", &value) == 1)
+			overlay = value ? 1 : 0;
+	}
+	std::fclose(f);
+	if (upscale >= 1 && upscale <= 4)
+	{
+		StoreUpscaleInBaseSettings(upscale);
+		EmuConfig.GS.UpscaleMultiplier = static_cast<float>(upscale);
+		MTGS::ApplySettings();
+	}
+	if (aspect <= 4)
+	{
+		s_game_aspect = aspect;
+		StoreAspectInBaseSettings(aspect);
+		ApplyGameAspect(aspect);
+	}
+	if (overlay >= 0)
+	{
+		s_game_show_performance_overlay = overlay != 0;
+		ApplyPerformanceOverlay();
+	}
+	ReadGameResolution();
+	ProbeLog("Menu settings: restored from %s (upscale=%u aspect=%u overlay=%d)\n", path.c_str(), s_game_upscale,
+		s_game_aspect, s_game_show_performance_overlay ? 1 : 0);
 }
 
 static void ApplyGameAspect(unsigned aspect)
@@ -491,8 +596,20 @@ void VMHostPoll()
 		return;
 
 	const bool cancel = (pressed & ORBIS_PAD_BUTTON_CIRCLE) != 0 || chord_edge;
-	const bool confirm = (pressed & ORBIS_PAD_BUTTON_CROSS) != 0;
-	if (cancel || (confirm && s_game_menu_selection != 1 && s_game_menu_selection != 2 && s_game_menu_selection != 3))
+	// Load/Delete state without a saved state: X does nothing (the rows are dimmed).
+	bool confirm = (pressed & ORBIS_PAD_BUTTON_CROSS) != 0 &&
+		!((s_game_menu_selection == 5 || s_game_menu_selection == 6) && !HasSlotOneState());
+	if (cancel || s_game_menu_selection != 6)
+		s_delete_state_armed = false;
+	if (confirm && s_game_menu_selection == 6 && !s_delete_state_armed)
+	{
+		s_delete_state_armed = true; // first X: ask for confirmation, keep the menu open
+		confirm = false;
+		PublishGameMenu();
+	}
+	// Rows that act inside the menu and keep it open: resolution, aspect, overlay, delete.
+	if (cancel || (confirm && s_game_menu_selection != 1 && s_game_menu_selection != 2 && s_game_menu_selection != 3 &&
+			s_game_menu_selection != 6))
 	{
 		s_game_menu_open = false;
 		s_blocked_pad_buttons |= raw;
@@ -513,13 +630,20 @@ void VMHostPoll()
 			ProbeLog("Emulator menu: load state from slot 1: %s\n", loaded ? "ok" : error.GetDescription().c_str());
 			VMManager::SetPaused(false);
 		}
-		else if (!cancel && s_game_menu_selection == 6)
+		else if (!cancel && s_game_menu_selection == 7)
+		{
+			// Like the console's reset button: reboot the PS2 with the same disc.
+			ProbeLog("Emulator menu: reset game\n");
+			VMManager::Reset();
+			VMManager::SetPaused(false);
+		}
+		else if (!cancel && s_game_menu_selection == 8)
 		{
 			s_return_to_main_menu.store(true, std::memory_order_release);
 			ProbeLog("VM stop request: return to main menu\n");
 			VMManager::SetState(VMState::Stopping);
 		}
-		else if (!cancel && s_game_menu_selection == 7)
+		else if (!cancel && s_game_menu_selection == 9)
 		{
 			ProbeLog("VM stop request: exit application\n");
 			VMManager::SetState(VMState::Stopping);
@@ -532,10 +656,27 @@ void VMHostPoll()
 	}
 	else
 	{
+		if (confirm && s_game_menu_selection == 6)
+		{
+			// Second X on "Delete saved state": delete and stay in the menu.
+			s_delete_state_armed = false;
+			bool ok = true;
+			for (const bool backup : {false, true})
+			{
+				const std::string path = SlotOneStatePath(backup);
+				if (!path.empty() && FileSystem::FileExists(path.c_str()) && !FileSystem::DeleteFilePath(path.c_str()))
+					ok = false;
+			}
+			ProbeLog("Emulator menu: delete saved state slot 1: %s\n", ok ? "ok" : "FAILED");
+			PublishGameMenu();
+			s_game_menu_direction = 0;
+			return;
+		}
 		if (confirm && s_game_menu_selection == 3)
 		{
 			s_game_show_performance_overlay = !s_game_show_performance_overlay;
 			ApplyPerformanceOverlay();
+			SaveMenuSettings();
 			PublishGameMenu();
 			s_game_menu_direction = 0;
 			return;
@@ -552,10 +693,12 @@ void VMHostPoll()
 		if (navigation && (navigation != s_game_menu_direction || elapsed >= s_game_menu_next_repeat))
 		{
 			s_game_menu_next_repeat = elapsed + (navigation == s_game_menu_direction ? 0.12 : 0.35);
+			if (navigation == ORBIS_PAD_BUTTON_UP || navigation == ORBIS_PAD_BUTTON_DOWN)
+				s_delete_state_armed = false; // moving away cancels a pending delete
 			if (navigation == ORBIS_PAD_BUTTON_UP)
-				s_game_menu_selection = s_game_menu_selection == 0 ? 7 : s_game_menu_selection - 1;
+				s_game_menu_selection = s_game_menu_selection == 0 ? 9 : s_game_menu_selection - 1;
 			else if (navigation == ORBIS_PAD_BUTTON_DOWN)
-				s_game_menu_selection = (s_game_menu_selection + 1) % 8;
+				s_game_menu_selection = (s_game_menu_selection + 1) % 10;
 			else if (s_game_menu_selection == 1 || s_game_menu_selection == 2 || s_game_menu_selection == 3)
 			{
 				const int delta = navigation == ORBIS_PAD_BUTTON_LEFT ? -1 : 1;
@@ -569,20 +712,25 @@ void VMHostPoll()
 						MTGS::ApplySettings();
 						ReadGameResolution();
 						EmuConfig.GS.UpscaleMultiplier = static_cast<float>(s_game_upscale);
-						ProbeLog("Internal resolution: requested=%ux applied=%ux menu_limit=%ux (session only)\n",
+						StoreUpscaleInBaseSettings(s_game_upscale);
+						ProbeLog("Internal resolution: requested=%ux applied=%ux menu_limit=%ux\n",
 							requested, s_game_upscale, s_max_game_upscale);
+						SaveMenuSettings();
 					}
 				}
 				else if (s_game_menu_selection == 2)
 				{
 					s_game_aspect = static_cast<unsigned>((static_cast<int>(s_game_aspect) + delta + 5) % 5);
+					StoreAspectInBaseSettings(s_game_aspect);
 					ApplyGameAspect(s_game_aspect);
-					ProbeLog("Aspect ratio: index=%u (session only)\n", s_game_aspect);
+					ProbeLog("Aspect ratio: index=%u\n", s_game_aspect);
+					SaveMenuSettings();
 				}
 				else if (delta != 0)
 				{
 					s_game_show_performance_overlay = !s_game_show_performance_overlay;
 					ApplyPerformanceOverlay();
+					SaveMenuSettings();
 				}
 			}
 			PublishGameMenu();
@@ -957,6 +1105,7 @@ static void* RunVM(void*)
 		Pad::SetControllerState(0, PadDualshock2::Inputs::PAD_ANALOG, 1.0f);
 		Pad::SetControllerState(0, PadDualshock2::Inputs::PAD_ANALOG, 0.0f);
 		ProbeLog("Controller: DualShock 2 analog mode enabled; both sticks and analog triggers forwarded.\n");
+		LoadMenuSettings();
 		s_verbose_diag = access("/data/PS4SX2/vm-verbose-log", F_OK) == 0;
 		ProbeLog("Verbose diagnostics: %s (single marker /data/PS4SX2/vm-verbose-log forces 1s heartbeat, TimedWaitGS, and GS/EE hotspot sampling)\n",
 			s_verbose_diag ? "ENABLED" : "disabled");

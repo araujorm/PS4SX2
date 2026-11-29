@@ -1143,6 +1143,8 @@ namespace PS4GameMenu
 			const unsigned upscale = menu_state.upscale;
 			const unsigned aspect = menu_state.aspect;
 			const bool show_performance_overlay = menu_state.show_overlay;
+			const bool has_saved_state = menu_state.has_saved_state;
+			const bool delete_armed = menu_state.delete_armed;
 			ImDrawList* draw = ImGui::GetBackgroundDrawList();
 			ImFont* font = ImGui::GetFont();
 			const ImVec2 size = ImGui::GetIO().DisplaySize;
@@ -1175,21 +1177,26 @@ namespace PS4GameMenu
 			std::snprintf(performance_label, sizeof(performance_label), "Performance overlay:  < %s >",
 				show_performance_overlay ? "On" : "Off");
 			const char* labels[] = {"Resume game", resolution, aspect_label, performance_label, "Save state", "Load state",
-				"Return to main menu", "Exit application"};
+				"Delete saved state", "Reset game", "Return to main menu", "Exit application"};
 			const char* descriptions[] = {
 				"Continue emulation from the current frame",
 				"Increase internal rendering quality for this session",
 				"Choose the display shape used by the GS renderer",
 				"Show or hide FPS, speed and timing indicators",
-				"Save the game as it is now to slot 1, then resume",
-				"Go back to the state saved in slot 1",
+				has_saved_state ? "Save the game as it is now to slot 1 (replaces the saved state), then resume" :
+				                  "Save the game as it is now to slot 1, then resume",
+				has_saved_state ? "Go back to the state saved in slot 1" : "No saved state in slot 1",
+				!has_saved_state ? "No saved state in slot 1" :
+				delete_armed     ? "Press X again to delete the saved state (Circle or another option cancels)" :
+				                   "Delete the state saved in slot 1 (asks for confirmation)",
+				"Restart the game from the beginning, like the console's reset button",
 				"Close the VM and reopen the PS4SX2 game library",
 				"Close the VM and exit PS4SX2"};
 			const auto draw_option_icon = [&](unsigned row, float cx, float cy, bool selected) {
 				const ImU32 icon_bg = selected ? IM_COL32(34, 127, 214, 255) : IM_COL32(16, 55, 86, 255);
 				const ImU32 icon_line = selected ? IM_COL32(231, 247, 255, 255) : IM_COL32(155, 204, 235, 255);
-				draw->AddCircleFilled(point(cx, cy), 29.0f * scale, icon_bg, 32);
-				draw->AddCircle(point(cx, cy), 29.0f * scale, selected ? accent : IM_COL32(49, 111, 155, 255), 32, 1.5f * scale);
+				draw->AddCircleFilled(point(cx, cy), 22.0f * scale, icon_bg, 32);
+				draw->AddCircle(point(cx, cy), 22.0f * scale, selected ? accent : IM_COL32(49, 111, 155, 255), 32, 1.5f * scale);
 				if (row == 0)
 				{
 					draw->AddTriangleFilled(point(cx - 7, cy - 11), point(cx - 7, cy + 11), point(cx + 13, cy), icon_line);
@@ -1222,6 +1229,22 @@ namespace PS4GameMenu
 				}
 				else if (row == 6)
 				{
+					// Delete: a bin.
+					draw->AddRect(point(cx - 9, cy - 7), point(cx + 9, cy + 13), icon_line, 2 * scale, 2.5f * scale, 0);
+					draw->AddLine(point(cx - 13, cy - 10), point(cx + 13, cy - 10), icon_line, 3 * scale);
+					draw->AddLine(point(cx - 4, cy - 14), point(cx + 4, cy - 14), icon_line, 3 * scale);
+					draw->AddLine(point(cx - 3, cy - 2), point(cx - 3, cy + 8), icon_line, 2 * scale);
+					draw->AddLine(point(cx + 3, cy - 2), point(cx + 3, cy + 8), icon_line, 2 * scale);
+				}
+				else if (row == 7)
+				{
+					// Reset: an open circle with an arrow head at its gap.
+					draw->PathArcTo(point(cx, cy), 11.0f * scale, 0.7f, 5.9f, 20);
+					draw->PathStroke(icon_line, 3 * scale);
+					draw->AddTriangleFilled(point(cx + 13, cy - 9), point(cx + 5, cy - 2), point(cx + 15, cy + 1), icon_line);
+				}
+				else if (row == 8)
+				{
 					draw->AddLine(point(cx - 12, cy), point(cx + 10, cy), icon_line, 3 * scale);
 					draw->AddLine(point(cx - 12, cy), point(cx - 2, cy - 9), icon_line, 3 * scale);
 					draw->AddLine(point(cx - 12, cy), point(cx - 2, cy + 9), icon_line, 3 * scale);
@@ -1232,19 +1255,21 @@ namespace PS4GameMenu
 					draw->AddLine(point(cx + 10, cy - 12), point(cx - 10, cy + 12), icon_line, 3 * scale);
 				}
 			};
-			for (unsigned row = 0; row < 8; row++)
+			for (unsigned row = 0; row < 10; row++)
 			{
-				const float y = 200.0f + row * 68.0f;
+				const float y = 192.0f + row * 55.0f;
 				const bool selected = selected_row == row;
-				draw->AddRectFilled(point(112, y), point(1808, y + 64),
+				// Load and Delete do nothing without a saved state: drawn dimmed.
+				const bool disabled = (row == 5 || row == 6) && !has_saved_state;
+				draw->AddRectFilled(point(112, y), point(1808, y + 51),
 					selected ? IM_COL32(20, 77, 125, 255) : IM_COL32(11, 33, 52, 255), 10.0f * scale);
 				if (selected)
-					draw->AddRect(point(112, y), point(1808, y + 64), accent, 10.0f * scale, 2.0f * scale, 0);
-				draw_option_icon(row, 168, y + 32, selected);
-				draw->AddText(font, 24.0f * scale, point(226, y + 8), white, labels[row]);
-				draw->AddText(font, 16.0f * scale, point(226, y + 40), muted, descriptions[row]);
+					draw->AddRect(point(112, y), point(1808, y + 51), accent, 10.0f * scale, 2.0f * scale, 0);
+				draw_option_icon(row, 168, y + 25, selected);
+				draw->AddText(font, 21.0f * scale, point(226, y + 4), disabled ? muted : white, labels[row]);
+				draw->AddText(font, 14.0f * scale, point(226, y + 30), muted, descriptions[row]);
 				if (row == 1 || row == 2 || row == 3)
-					draw->AddText(font, 20.0f * scale, point(1580, y + 21), selected ? white : muted,
+					draw->AddText(font, 20.0f * scale, point(1580, y + 15), selected ? white : muted,
 						row == 1 ? "ADJUST" : (row == 2 ? "SELECT" : "TOGGLE"));
 			}
 			char hint[128];
@@ -1479,10 +1504,10 @@ namespace PS4GameMenu
 	}
 
 	void SetInGameMenu(bool visible, unsigned selected, unsigned upscale, unsigned max_upscale, unsigned aspect,
-		bool show_performance_overlay)
+		bool show_performance_overlay, bool has_saved_state, bool delete_armed)
 	{
 		const unsigned state = PackInGameMenuState({visible, selected, upscale, max_upscale, aspect,
-			show_performance_overlay});
+			show_performance_overlay, has_saved_state, delete_armed});
 		s_in_game_state.store(state, std::memory_order_release);
 		// Paused emulation produces no VSync. Queue the redraw on the GS thread
 		// so every value change is visible immediately in the panel.

@@ -247,6 +247,15 @@ static int __Deci2Call(int call, u32 *addr)
 	return 0;
 }
 
+#if defined(PCSX2_PS4_VM_BOOT)
+#include <atomic>
+// Global (not namespaced): read by ps4/vm/main.cpp and ps4/vm/HostVM.cpp.
+// See PS4YieldFastForward below.
+bool g_ps4_yield_fast_forward = true;
+std::atomic<u64> g_ps4_yield_skips{0};
+std::atomic<u64> g_ps4_yield_skipped_cycles{0};
+#endif
+
 namespace R5900 {
 namespace Interpreter {
 namespace OpcodeImpl {
@@ -907,6 +916,31 @@ void MOVN() {
 // This function is the only one that uses Sifcmd.h in Pcsx2.
 #include "Sifcmd.h"
 
+#if defined(PCSX2_PS4_VM_BOOT)
+#include <atomic>
+// Idle-yield fast-forward (PS4). Many games park a thread in a loop that only
+// calls RotateThreadReadyQueue (syscall 0x2b), e.g. "for (;;) yield();" or
+// "do yield(); while (!ready());". On a PS2 each call is cheap; here every one
+// runs the BIOS exception path, and Dog's Life spent most of the EE thread on
+// it. When yields repeat within a short window, nothing can change before the
+// next scheduled event, so jump the EE clock to that event - the same idea as
+// the IntcStat and WaitLoop speedhacks. Disable with /data/PS4SX2/vm-no-yield-skip.
+static u64 s_ps4_last_yield_cycle = 0;
+
+static __fi void PS4YieldFastForward()
+{
+	const u64 now = cpuRegs.cycle;
+	const bool repeated = s_ps4_last_yield_cycle != 0 && (now - s_ps4_last_yield_cycle) < 8192;
+	if (repeated && cpuRegs.nextEventCycle > now && (now - cpuRegs.lastEventCycle) > 8)
+	{
+		g_ps4_yield_skipped_cycles.fetch_add(cpuRegs.nextEventCycle - now, std::memory_order_relaxed);
+		g_ps4_yield_skips.fetch_add(1, std::memory_order_relaxed);
+		cpuRegs.cycle = cpuRegs.nextEventCycle;
+	}
+	s_ps4_last_yield_cycle = cpuRegs.cycle;
+}
+#endif
+
 void SYSCALL()
 {
 #if !defined(PCSX2_PS4_CORE_PROBE)
@@ -938,6 +972,11 @@ void SYSCALL()
 		cpuRegs.cycle += 5650;
 		return;
 	}
+
+#if defined(PCSX2_PS4_VM_BOOT)
+	if (call == 0x2b && g_ps4_yield_fast_forward)
+		PS4YieldFastForward();
+#endif
 
 	switch (static_cast<Syscall>(call))
 	{

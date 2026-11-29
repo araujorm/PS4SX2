@@ -29,6 +29,7 @@
 #include "ps4/core/VulkanVideoOut.h"
 #include "ps4/core/ThreadCPUMetricsPS4.h"
 #include "ps4/core/ThreadAffinityPS4.h"
+#include "ps4/core/BuzzUsbPS4.h"
 #include "ps4/core/AudioStreamPS4.h"
 #include "ps4/core/ProbeLoggerPS4.h"
 #include "ps4/core/TelemetryPS4.h"
@@ -635,6 +636,12 @@ static void* RunVM(void*)
 	settings->SetBoolValue("EmuCore/Speedhacks", "vuFlagHack", true);
 	settings->SetBoolValue("EmuCore/Speedhacks", "IntcStat", true);
 	settings->SetBoolValue("EmuCore/Speedhacks", "WaitLoop", true);
+	// Opt-in: PCSX2's Instant DMA game fix runs pending DMAs back to back in one event
+	// test instead of one event per DMA tag. Jungle Party took ~255,000 MFIFO VIF and
+	// ~97,000 GIF interrupts per second, each its own EE event test.
+	const bool instant_dma = access("/data/PS4SX2/vm-instant-dma", F_OK) == 0;
+	settings->SetBoolValue("EmuCore/Gamefixes", "InstantDMAHack", instant_dma);
+	ProbeLog("Instant DMA game fix: %s\n", instant_dma ? "forced on by /data/PS4SX2/vm-instant-dma" : "game database default");
 	const bool fast_cdvd = access("/data/PS4SX2/vm-fast-cdvd", F_OK) == 0 &&
 	                       access("/data/PS4SX2/vm-no-fast-cdvd", F_OK) != 0;
 	settings->SetBoolValue("EmuCore/Speedhacks", "fastCDVD", fast_cdvd);
@@ -644,8 +651,41 @@ static void* RunVM(void*)
 	settings->SetFloatValue("EmuCore/GS", "upscale_multiplier", 1.0f);
 	const bool disable_shader_cache = access("/data/PS4SX2/vm-no-shader-cache", F_OK) == 0;
 	settings->SetBoolValue("EmuCore/GS", "DisableShaderCache", disable_shader_cache);
+	// Opt-in deinterlacing mode (default Automatic, which picks motion-adaptive for
+	// field-rendered games and can shimmer on blinking lights). First marker found wins.
+	{
+		static const struct
+		{
+			const char* marker;
+			GSInterlaceMode mode;
+		} modes[] = {
+			{"/data/PS4SX2/vm-deinterlace-blend", GSInterlaceMode::BlendTFF},
+			{"/data/PS4SX2/vm-deinterlace-bob", GSInterlaceMode::BobTFF},
+			{"/data/PS4SX2/vm-deinterlace-weave", GSInterlaceMode::WeaveTFF},
+			{"/data/PS4SX2/vm-deinterlace-adaptive", GSInterlaceMode::AdaptiveTFF},
+			{"/data/PS4SX2/vm-deinterlace-off", GSInterlaceMode::Off},
+		};
+		const char* chosen = nullptr;
+		for (const auto& m : modes)
+		{
+			if (access(m.marker, F_OK) == 0)
+			{
+				settings->SetIntValue("EmuCore/GS", "deinterlace_mode", static_cast<int>(m.mode));
+				chosen = m.marker;
+				break;
+			}
+		}
+		ProbeLog("Deinterlacing: %s\n", chosen ? chosen : "Automatic (default)");
+	}
 	settings->SetBoolValue("EmuCore/GS", "HWSpinGPUForReadbacks", false);
 	settings->SetBoolValue("EmuCore/GS", "HWSpinCPUForReadbacks", false);
+	// Opt-in: GS local memory reads (VIF1 GS->EE transfers) without waiting for the GS
+	// thread to finish its queue. Dog's Life did ~57,000 of them per second in its intro
+	// menu and the EE thread spent ~430 ms/s blocked on the GS. May read stale data.
+	const bool gs_readback_unsync = access("/data/PS4SX2/vm-gs-readback-unsync", F_OK) == 0;
+	if (gs_readback_unsync)
+		settings->SetIntValue("EmuCore/GS", "HWDownloadMode", static_cast<int>(GSHardwareDownloadMode::Unsynchronized));
+	ProbeLog("GS readbacks: %s\n", gs_readback_unsync ? "unsynchronized by /data/PS4SX2/vm-gs-readback-unsync" : "synchronized (default)");
 	// (AI-assisted) Hardware palette conversion, frame preloading, and partial invalidation bypass
 	// reduce CPU stalls in 1x/2x upscale; needs proper testing.
 	settings->SetBoolValue("EmuCore/GS", "paltex", true);
@@ -697,6 +737,11 @@ static void* RunVM(void*)
 	const bool audio_enabled = access("/data/PS4SX2/vm-no-audio", F_OK) != 0;
 	settings->SetStringValue("SPU2/Output", "Backend", audio_enabled ? "Cubeb" : "Null");
 	settings->SetStringValue("SPU2/Output", "SyncMode", "TimeStretch");
+	// Emulated Buzz! receiver on USB port 1, fed by a real wired receiver plugged
+	// into the PS4 (ps4/core/BuzzUsbPS4.cpp). Disable with /data/PS4SX2/vm-no-buzz.
+	const bool buzz_enabled = access("/data/PS4SX2/vm-no-buzz", F_OK) != 0;
+	settings->SetStringValue("USB1", "Type", buzz_enabled ? "BuzzDevice" : "None");
+	ProbeLog("USB port 1: %s\n", buzz_enabled ? "Buzz! receiver (real receiver bridge)" : "not connected (vm-no-buzz)");
 	// (AI-assisted) Longer sequences suit slowed audio and need fewer overlap
 	// searches. Leave enough queued audio for the resulting larger bursts.
 	// Needs proper testing with speech, transitions and pause on the console.
@@ -765,6 +810,12 @@ static void* RunVM(void*)
 	// (AI-assisted) Fase 3-B REVERTED 2026-10-12: SMC skip default ON broke GTA SLUS-20946
 	// (Unknown SPECIAL 00000001 at 00eaa1c4, Trap 00eaa1d4, stuck at 8000fe74 100% unavailable).
 	// GoW gained +18pp but GTA unbootable -> revert to exact SMC. Opt-in via /data/PS4SX2/vm-skip-smc. Needs proper testing.
+	{
+		extern bool g_ps4_yield_fast_forward;
+		g_ps4_yield_fast_forward = access("/data/PS4SX2/vm-no-yield-skip", F_OK) != 0;
+		ProbeLog("EE idle-yield fast-forward: %s (disable with /data/PS4SX2/vm-no-yield-skip)\n",
+			g_ps4_yield_fast_forward ? "enabled" : "disabled by marker");
+	}
 	g_ps4_skip_smc_checks = access("/data/PS4SX2/vm-skip-smc", F_OK) == 0;
 	ProbeLog("EE JIT manual SMC validation: %s (%s)\n",
 		g_ps4_skip_smc_checks ? "relaxed (skip per-block checks, manual protection only)" : "enabled for all games (exact block checks)",
@@ -818,6 +869,13 @@ static void* RunVM(void*)
 		ProbeLog("PS1 compatibility profile: full BIOS boot; exact SMC checks; byte-copy fusion and VTLB register caches OFF; WaitLoop=upstream; IntcStat/fastCDVD/MTVU OFF; EE rate=0 skip=0\n");
 	}
 	boot.filename = s_selected_game;
+	// Opt-in: boot the PS2 BIOS (its browser manages memory card saves) instead of the
+	// selected game. The app has no memory card manager of its own.
+	if (access("/data/PS4SX2/vm-boot-bios", F_OK) == 0)
+	{
+		ProbeLog("Disc selection: /data/PS4SX2/vm-boot-bios present, booting the PS2 BIOS instead of %s\n", boot.filename.c_str());
+		boot.filename.clear();
+	}
 	ProbeLog("Session archive: platform marker saved=%d platform=%s\n",
 		PS4SessionLogs::MarkGame(platform) ? 1 : 0,
 		platform == GamePlatform::PS1 ? "PS1" : platform == GamePlatform::PS2 ? "PS2" : "Other");
@@ -1073,6 +1131,8 @@ int main()
 		ProbeLog("CPU thread failed: %d\n", rc);
 	if (s_pad >= 0)
 		scePadClose(s_pad);
+	// A USB transfer left pending in the system can block the exit/relaunch below.
+	BuzzUsbPS4::Stop();
 	const bool relaunch_main_menu = rc == 0 && s_return_to_main_menu.load(std::memory_order_acquire);
 	Log::SetHostOutputLevel(LOGLEVEL_NONE, nullptr);
 	PS4Telemetry::Stage(relaunch_main_menu ? "exit-relaunch" : "exit");

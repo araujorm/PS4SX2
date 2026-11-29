@@ -16,6 +16,13 @@
 #include "CDVD/CDVD.h"
 
 #include <math.h>
+#if defined(PCSX2_PS4_VM_BOOT)
+#include "common/Timer.h"
+#include <atomic>
+// Host time spent in SPU2 mixing and USB emulation, logged by HostVM.cpp.
+std::atomic<u64> g_ps4_spu2_ticks{0};
+std::atomic<u64> g_ps4_usb_ticks{0};
+#endif
 
 /* Config.PsxType == 1: PAL:
 	 VBlank interlaced		50.00 Hz
@@ -482,7 +489,15 @@ void psxRcntUpdate()
 	const u32 spu2_delta = (psxRegs.cycle - lClocks) % 768;
 	psxCounters[6].startCycle = psxRegs.cycle - spu2_delta;
 	psxCounters[6].deltaCycles = psxCounters[6].rate;
+#if defined(PCSX2_PS4_VM_BOOT)
+	{
+		const Common::Timer::Value t0 = Common::Timer::GetCurrentValue();
+		SPU2async();
+		g_ps4_spu2_ticks.fetch_add(Common::Timer::GetCurrentValue() - t0, std::memory_order_relaxed);
+	}
+#else
 	SPU2async();
+#endif
 	psxNextDeltaCounter = psxCounters[6].deltaCycles;
 
 	DEV9async(1);    
@@ -491,7 +506,13 @@ void psxRcntUpdate()
 
 	if (diffusb >= psxCounters[7].deltaCycles)
 	{
+#if defined(PCSX2_PS4_VM_BOOT)
+		const Common::Timer::Value t0 = Common::Timer::GetCurrentValue();
 		USBasync(diffusb);
+		g_ps4_usb_ticks.fetch_add(Common::Timer::GetCurrentValue() - t0, std::memory_order_relaxed);
+#else
+		USBasync(diffusb);
+#endif
 		psxCounters[7].startCycle += psxCounters[7].rate * (diffusb / psxCounters[7].rate);
 		psxCounters[7].deltaCycles = psxCounters[7].rate;
 	}

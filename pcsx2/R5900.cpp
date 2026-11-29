@@ -40,6 +40,13 @@
 #define fflush(f) ((void)0)
 
 #include "fmt/format.h"
+#if defined(PCSX2_PS4_VM_BOOT)
+#include "common/Timer.h"
+#include <atomic>
+// Host time spent running IOP code and IOP events on the EE thread, logged by HostVM.cpp.
+std::atomic<u64> g_ps4_iop_exec_ticks{0};
+std::atomic<u64> g_ps4_iop_event_ticks{0};
+#endif
 
 using namespace R5900;	// for R5900 disasm tools
 
@@ -466,12 +473,24 @@ __fi void _cpuEventTest_Shared()
 		//if( EEsCycle < -450 )
 		//	Console.WriteLn( " IOP ahead by: %d cycles", -EEsCycle );
 
+#if defined(PCSX2_PS4_VM_BOOT)
+		const Common::Timer::Value iop_t0 = Common::Timer::GetCurrentValue();
 		EEsCycle = psxCpu->ExecuteBlock(EEsCycle);
+		g_ps4_iop_exec_ticks.fetch_add(Common::Timer::GetCurrentValue() - iop_t0, std::memory_order_relaxed);
+#else
+		EEsCycle = psxCpu->ExecuteBlock(EEsCycle);
+#endif
 
 		iopEventAction = false;
 	}
 
+#if defined(PCSX2_PS4_VM_BOOT)
+	const Common::Timer::Value iop_ev_t0 = Common::Timer::GetCurrentValue();
 	iopEventTest();
+	g_ps4_iop_event_ticks.fetch_add(Common::Timer::GetCurrentValue() - iop_ev_t0, std::memory_order_relaxed);
+#else
+	iopEventTest();
+#endif
 #if defined(PCSX2_PS4_VM_BOOT)
 	event_profile.Checkpoint(PS4EEEventProfile::Phase::IOP);
 #endif

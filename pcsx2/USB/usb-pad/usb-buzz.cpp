@@ -12,6 +12,9 @@
 #include "USB/usb-pad/usb-buzz.h"
 #include "USB/usb-pad/usb-pad.h"
 #include <common/Console.h>
+#if defined(PCSX2_PS4)
+#include "ps4/core/BuzzUsbPS4.h"
+#endif
 
 namespace usb_pad
 {
@@ -141,6 +144,12 @@ namespace usb_pad
 				break;
 			case SET_IDLE:
 				break;
+#if defined(PCSX2_PS4)
+			case SET_REPORT:
+				// Lamp report from the game: pass it on to the real receiver.
+				BuzzUsbPS4::SetLamps(data, length);
+				break;
+#endif
 			default:
 				ret = usb_desc_handle_control(dev, p, request, value, index, length, data);
 				if (ret >= 0)
@@ -164,6 +173,18 @@ namespace usb_pad
 		switch (p->pid)
 		{
 			case USB_TOKEN_IN:
+#if defined(PCSX2_PS4)
+				// A real receiver on the PS4 USB port drives the 20 button bits
+				// directly; its layout is the same as this report's.
+				if (BuzzUsbPS4::Connected())
+				{
+					const u32 buttons = BuzzUsbPS4::Buttons();
+					u8* raw = reinterpret_cast<u8*>(&s->data);
+					raw[2] = static_cast<u8>(buttons);
+					raw[3] = static_cast<u8>(buttons >> 8);
+					raw[4] = static_cast<u8>((raw[4] & 0xF0) | ((buttons >> 16) & 0x0F));
+				}
+#endif
 				if (std::memcmp(&s->lastData, &s->data, sizeof(s->data)) != 0)
 				{
 					pxAssert(p->buffer_size >= sizeof(s->data));
@@ -173,6 +194,9 @@ namespace usb_pad
 
 					std::memcpy(p->buffer_ptr, &s->data, sizeof(s->data));
 					std::memcpy(&s->lastData, &s->data, sizeof(s->data));
+#if defined(PCSX2_PS4)
+					BuzzUsbPS4::NoteDelivered();
+#endif
 
 					p->actual_length += sizeof(s->data);
 				}
@@ -194,6 +218,11 @@ namespace usb_pad
 	{
 		BuzzState* s = USB_CONTAINER_OF(dev, BuzzState, dev);
 		delete s;
+#if defined(PCSX2_PS4)
+		// The game is gone: switch the real receiver's lamps off.
+		static constexpr uint8_t lamps_off[7] = {};
+		BuzzUsbPS4::SetLamps(lamps_off, sizeof(lamps_off));
+#endif
 	}
 
 	const char* BuzzDevice::Name() const
@@ -219,6 +248,10 @@ namespace usb_pad
 	USBDevice* BuzzDevice::CreateDevice(SettingsInterface& si, u32 port, u32 subtype) const
 	{
 		BuzzState* s = new BuzzState(port);
+
+#if defined(PCSX2_PS4)
+		BuzzUsbPS4::Start();
+#endif
 
 		s->desc.full = &s->desc_dev;
 		s->desc.str = desc_strings;

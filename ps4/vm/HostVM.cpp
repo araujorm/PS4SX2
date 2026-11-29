@@ -16,6 +16,9 @@
 #include "ps4/core/EEEventProfilePS4.h"
 #include "ps4/core/GSProfilePS4.h"
 #include "ps4/core/WorkerProfilePS4.h"
+#include "ps4/core/BuzzUsbPS4.h"
+#include "SPU2/SPU2ThreadPS4.h"
+#include <orbis/libkernel.h>
 #include <string>
 #include <mutex>
 #include <cstring>
@@ -23,6 +26,13 @@
 #include <future>
 #include <pthread.h>
 #include <atomic>
+// Defined in pcsx2/R5900.cpp and pcsx2/IopCounters.cpp (PS4 EE thread split).
+extern std::atomic<u64> g_ps4_iop_exec_ticks, g_ps4_iop_event_ticks, g_ps4_spu2_ticks, g_ps4_usb_ticks;
+extern unsigned long long g_orbis_ee_waitvu_ticks, g_orbis_ee_vuring_ticks;
+extern unsigned long long g_orbis_ee_waitgs_ticks, g_orbis_ee_stall_ticks, g_orbis_ee_vsyncq_ticks;
+extern unsigned long long g_orbis_ee_throttle_ticks;
+// Defined in pcsx2/R5900OpcodeImpl.cpp (idle-yield fast-forward).
+extern std::atomic<u64> g_ps4_yield_skips, g_ps4_yield_skipped_cycles;
 
 // (AI-assisted) CPU work is queued to the thread that owns VMManager and its memory.
 static pthread_t s_cpu_thread;
@@ -279,6 +289,37 @@ void Host::OnPerformanceMetricsUpdated()
 		vu_usage, PerformanceMetrics::GetVUThreadAverageTime(),
 		(ee_usage + gs_usage + vu_usage > 0.0) ? "samples" : "no_samples",
 		PerformanceMetrics::GetGPUUsage(), gpu_ms, gpu_ms > 0.0f ? "samples" : "no_samples");
+	{
+		const double per_s = profile_interval > 0.0 ? 1.0 / profile_interval : 0.0;
+		auto ms = [per_s](std::atomic<u64>& ticks) {
+			return Common::Timer::ConvertValueToMilliseconds(ticks.exchange(0, std::memory_order_relaxed)) * per_s;
+		};
+		const double iop_exec = ms(g_ps4_iop_exec_ticks), iop_event = ms(g_ps4_iop_event_ticks);
+		const double spu2 = ms(g_ps4_spu2_ticks), usb = ms(g_ps4_usb_ticks);
+		ProbeLog("EE thread split ms_per_s: IOP_exec=%.1f IOP_events=%.1f (of which SPU2=%.1f USB=%.1f)\n",
+			iop_exec, iop_event, spu2, usb);
+		{
+			// DMAC interrupt handlers and EE-side waits on the VU1/GS threads (TSC ticks).
+			static const double tsc_ms = 1000.0 / static_cast<double>(sceKernelGetTscFrequency());
+			static unsigned long long last[6];
+			unsigned long long* const waits[6] = {&g_orbis_ee_waitvu_ticks, &g_orbis_ee_vuring_ticks,
+				&g_orbis_ee_waitgs_ticks, &g_orbis_ee_stall_ticks, &g_orbis_ee_vsyncq_ticks, &g_orbis_ee_throttle_ticks};
+			double w[6];
+			for (int i = 0; i < 6; i++)
+			{
+				const unsigned long long now = *waits[i];
+				w[i] = static_cast<double>(now - last[i]) * tsc_ms * per_s;
+				last[i] = now;
+			}
+			ProbeLog("EE waits ms_per_s: wait_vu=%.1f vu_ring_full=%.1f wait_gs=%.1f gs_ring_stall=%.1f vsync_queue=%.1f throttle=%.1f\n",
+				w[0], w[1], w[2], w[3], w[4], w[5]);
+		}
+		ProbeLog("EE idle-yield fast-forward: skips_per_s=%.0f skipped_ee_cycles_per_s=%.0f\n",
+			g_ps4_yield_skips.exchange(0, std::memory_order_relaxed) * per_s,
+			g_ps4_yield_skipped_cycles.exchange(0, std::memory_order_relaxed) * per_s);
+	}
+	BuzzUsbPS4::LogStats(profile_interval);
+	SPU2Thread::LogStats(profile_interval);
 	PS4IPUProfile::LogInterval(profile_interval);
 	PS4EEEventProfile::LogInterval(profile_interval);
 	PS4GSProfile::LogInterval(profile_interval);

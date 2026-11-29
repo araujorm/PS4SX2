@@ -14,6 +14,21 @@
 #include "common/Path.h"
 #include "common/StringUtil.h"
 
+#if defined(PCSX2_PS4_VM_BOOT)
+extern void ProbeLog(const char* format, ...);
+// Memory card diagnostics for the boot log: every failed card operation and the
+// first answers of "no card", which games report as a missing or damaged card.
+static void PS4McdNoteFailure(const char* op, uint slot, u32 adr, int size, s32 result)
+{
+	static int s_logged = 0;
+	if (s_logged < 200)
+	{
+		s_logged++;
+		ProbeLog("[mcd] %s FAILED: slot=%u adr=%08x size=%d result=%d\n", op, slot, adr, size, result);
+	}
+}
+#endif
+
 #include <array>
 #include <chrono>
 
@@ -475,6 +490,9 @@ void FileMemoryCard::FlushCache(uint slot, const char* why)
 	std::printf("[mcd] slot %u: wrote back %u block(s) (%zu KiB) in %u write(s), %.1f ms (%s)%s\n", slot, blocks,
 		bytes >> 10, runs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count(), why,
 		ok ? "" : " -- WRITE FAILED");
+#if defined(PCSX2_PS4_VM_BOOT)
+	ProbeLog("[mcd] slot %u: wrote back %u block(s) (%zu KiB) (%s)%s\n", slot, blocks, bytes >> 10, why, ok ? "" : " -- WRITE FAILED");
+#endif
 	if (!ok)
 		Host::ReportErrorAsync("Memory Card Write Failed", "Error writing the memory card file.");
 }
@@ -912,7 +930,14 @@ s32 FileMcd_IsPresent(uint port, uint slot)
 	switch (EmuConfig.Mcd[combinedSlot].Type)
 	{
 		case MemoryCardType::File:
-			return Mcd::impl.IsPresent(combinedSlot);
+		{
+			const s32 present = Mcd::impl.IsPresent(combinedSlot);
+#if defined(PCSX2_PS4_VM_BOOT)
+			if (!present)
+				PS4McdNoteFailure("IsPresent", combinedSlot, 0, 0, present);
+#endif
+			return present;
+		}
 		case MemoryCardType::Folder:
 			return Mcd::implFolder.IsPresent(combinedSlot);
 		default:
@@ -956,7 +981,14 @@ s32 FileMcd_Read(uint port, uint slot, u8* dest, u32 adr, int size)
 	switch (EmuConfig.Mcd[combinedSlot].Type)
 	{
 		case MemoryCardType::File:
-			return Mcd::impl.Read(combinedSlot, dest, adr, size);
+		{
+			const s32 result = Mcd::impl.Read(combinedSlot, dest, adr, size);
+#if defined(PCSX2_PS4_VM_BOOT)
+			if (result != 1)
+				PS4McdNoteFailure("Read", combinedSlot, adr, size, result);
+#endif
+			return result;
+		}
 		case MemoryCardType::Folder:
 			return Mcd::implFolder.Read(combinedSlot, dest, adr, size);
 		default:
@@ -970,7 +1002,14 @@ s32 FileMcd_Save(uint port, uint slot, const u8* src, u32 adr, int size)
 	switch (EmuConfig.Mcd[combinedSlot].Type)
 	{
 		case MemoryCardType::File:
-			return Mcd::impl.Save(combinedSlot, src, adr, size);
+		{
+			const s32 result = Mcd::impl.Save(combinedSlot, src, adr, size);
+#if defined(PCSX2_PS4_VM_BOOT)
+			if (result != 1)
+				PS4McdNoteFailure("Save", combinedSlot, adr, size, result);
+#endif
+			return result;
+		}
 		case MemoryCardType::Folder:
 			return Mcd::implFolder.Save(combinedSlot, src, adr, size);
 		default:
@@ -984,7 +1023,14 @@ s32 FileMcd_EraseBlock(uint port, uint slot, u32 adr)
 	switch (EmuConfig.Mcd[combinedSlot].Type)
 	{
 		case MemoryCardType::File:
-			return Mcd::impl.EraseBlock(combinedSlot, adr);
+		{
+			const s32 result = Mcd::impl.EraseBlock(combinedSlot, adr);
+#if defined(PCSX2_PS4_VM_BOOT)
+			if (result != 1)
+				PS4McdNoteFailure("EraseBlock", combinedSlot, adr, 0, result);
+#endif
+			return result;
+		}
 		case MemoryCardType::Folder:
 			return Mcd::implFolder.EraseBlock(combinedSlot, adr);
 		default:

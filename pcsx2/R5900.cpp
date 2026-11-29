@@ -280,6 +280,12 @@ __fi void cpuClearInt( uint i )
 	OrbisDmaStallStore(cpuRegs.dmastall & ~(1u << i)); // vk-285-99
 }
 
+#if defined(PCSX2_PS4_VM_BOOT)
+// DMAC/interrupt handler cost per channel for the boot log (HostVM.cpp): every call is
+// counted, one call in 64 is timed with the TSC (estimated time = sampled * 64).
+unsigned long long g_ps4_dmaint_calls[32], g_ps4_dmaint_sampled_ticks[32];
+#endif
+
 static __fi void TESTINT( u8 n, void (*callback)() )
 {
 	if( !(cpuRegs.interrupt & (1 << n)) ) return;
@@ -287,7 +293,18 @@ static __fi void TESTINT( u8 n, void (*callback)() )
 	if(CHECK_INSTANTDMAHACK || cpuTestCycle( cpuRegs.sCycle[n], cpuRegs.eCycle[n] ) )
 	{
 		cpuClearInt( n );
+#if defined(PCSX2_PS4_VM_BOOT)
+		if ((++g_ps4_dmaint_calls[n] & 63) == 0)
+		{
+			const unsigned long long t0 = __builtin_ia32_rdtsc();
+			callback();
+			g_ps4_dmaint_sampled_ticks[n] += __builtin_ia32_rdtsc() - t0;
+		}
+		else
+			callback();
+#else
 		callback();
+#endif
 	}
 	else
 		cpuSetNextEvent( cpuRegs.sCycle[n], cpuRegs.eCycle[n] );

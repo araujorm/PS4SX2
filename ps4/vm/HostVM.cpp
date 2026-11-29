@@ -31,6 +31,7 @@ extern std::atomic<u64> g_ps4_iop_exec_ticks, g_ps4_iop_event_ticks, g_ps4_spu2_
 extern unsigned long long g_orbis_ee_waitvu_ticks, g_orbis_ee_vuring_ticks;
 extern unsigned long long g_orbis_ee_waitgs_ticks, g_orbis_ee_stall_ticks, g_orbis_ee_vsyncq_ticks;
 extern unsigned long long g_orbis_ee_throttle_ticks;
+extern unsigned long long g_ps4_dmaint_calls[32], g_ps4_dmaint_sampled_ticks[32];
 // Defined in pcsx2/R5900OpcodeImpl.cpp (idle-yield fast-forward).
 extern std::atomic<u64> g_ps4_yield_skips, g_ps4_yield_skipped_cycles;
 
@@ -313,6 +314,25 @@ void Host::OnPerformanceMetricsUpdated()
 			}
 			ProbeLog("EE waits ms_per_s: wait_vu=%.1f vu_ring_full=%.1f wait_gs=%.1f gs_ring_stall=%.1f vsync_queue=%.1f throttle=%.1f\n",
 				w[0], w[1], w[2], w[3], w[4], w[5]);
+			// Interrupt handlers (R5900.h numbering), time estimated from 1-in-64 samples.
+			static const int chans[] = {20, 1, 2, 10, 11, 0, 3, 4, 5, 6, 8, 9, 16, 17, 18, 19};
+			static const char* const names[] = {"mtvu_busy", "vif1", "gif", "mfifo_vif", "mfifo_gif", "vif0", "ipu_from",
+				"ipu_to", "sif0", "sif1", "spr_from", "spr_to", "gif_unit", "vu0_finish", "vu1_finish", "ipu_process"};
+			static unsigned long long last_calls[32], last_ticks[32];
+			char line[640];
+			int len = snprintf(line, sizeof(line), "EE interrupt handlers ms_per_s(calls_per_s):");
+			for (size_t i = 0; i < sizeof(chans) / sizeof(chans[0]); i++)
+			{
+				const int c = chans[i];
+				const unsigned long long calls = g_ps4_dmaint_calls[c], ticks = g_ps4_dmaint_sampled_ticks[c];
+				const double calls_s = static_cast<double>(calls - last_calls[c]) * per_s;
+				const double ms_s = static_cast<double>(ticks - last_ticks[c]) * 64.0 * tsc_ms * per_s;
+				last_calls[c] = calls;
+				last_ticks[c] = ticks;
+				if (calls_s >= 1.0 && len > 0 && len < static_cast<int>(sizeof(line)))
+					len += snprintf(line + len, sizeof(line) - len, " %s=%.1f(%.0f)", names[i], ms_s, calls_s);
+			}
+			ProbeLog("%s\n", line);
 		}
 		ProbeLog("EE idle-yield fast-forward: skips_per_s=%.0f skipped_ee_cycles_per_s=%.0f\n",
 			g_ps4_yield_skips.exchange(0, std::memory_order_relaxed) * per_s,

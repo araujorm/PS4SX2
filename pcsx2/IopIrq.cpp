@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "SPU2/SPU2ThreadPS4.h"
 #include "DEV9/DEV9.h"
 #include "USB/USB.h"
 #include "IopHw.h"
@@ -39,6 +40,10 @@ void fwIrq()
 
 void spu2Irq()
 {
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	if (SPU2Thread::DeferIfMixer(SPU2Thread::Deferred::Irq))
+		return;
+#endif
 	#ifdef SPU2IRQTEST
 		Console.Warning("spu2Irq");
 	#endif

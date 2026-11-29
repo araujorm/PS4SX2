@@ -12,6 +12,7 @@
 #include "IopHw.h"
 #include "R3000A.h"
 #include "SPU2/Debug.h"
+#include "SPU2/SPU2ThreadPS4.h"
 #include "SPU2/defs.h"
 #include "SPU2/Dma.h"
 #include "SPU2/regs.h"
@@ -314,7 +315,8 @@ __forceinline void CheckDMAProgress(int cid)
 static constexpr uint TickInterval = 768;
 static constexpr int SanityInterval = 4800;
 
-__forceinline void TimeUpdate(u64 cClocks)
+// Mixes up to cClocks. With the PS4 SPU2 thread this runs on the mixer thread.
+static void TimeUpdateMix(u64 cClocks)
 {
 	u32 dClocks = cClocks - lClocks;
 
@@ -361,10 +363,254 @@ __forceinline void TimeUpdate(u64 cClocks)
 
 		spu2Mix();
 	}
+}
+
+__forceinline void TimeUpdate(u64 cClocks)
+{
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	if (SPU2Thread::Enabled())
+	{
+		SPU2Thread::SyncTo(cClocks);
+		SPU2Thread::FlushDeferred();
+	}
+	else
+#endif
+		TimeUpdateMix(cClocks);
 
 	CheckDMAProgress(0);
 	CheckDMAProgress(1);
 }
+
+#if defined(PCSX2_PS4_SPU2_THREAD)
+#include "ps4/core/ThreadAffinityPS4.h"
+#include <atomic>
+#include <immintrin.h>
+#include <pthread.h>
+#include <sched.h>
+#include <time.h>
+#include <unistd.h>
+
+extern void ProbeLog(const char* format, ...);
+
+namespace SPU2Thread
+{
+	// About 1.3 ms of audio: how far the EE thread may run ahead of the mixer.
+	static constexpr u64 kMaxLagCycles = 64 * TickInterval;
+
+	static std::atomic<bool> s_enabled{false};
+	static std::atomic<bool> s_running{false};
+	static std::atomic<u64> s_target{0};
+	static std::atomic<u64> s_done{0};
+	static std::atomic<u32> s_deferred{0};
+	static thread_local bool t_mixer = false;
+	static pthread_t s_thread;
+
+	// Statistics (EE thread waits and mixer busy time), in nanoseconds.
+	static std::atomic<u64> s_stat_mix_ns{0};
+	static std::atomic<u64> s_stat_wait_ns{0};
+	static std::atomic<u64> s_stat_syncs{0};
+	static std::atomic<u64> s_stat_sync_noops{0};
+	static std::atomic<u64> s_stat_sync_waits{0};
+	static std::atomic<u64> s_stat_reads{0};
+	static std::atomic<u64> s_stat_writes{0};
+	static std::atomic<u64> s_stat_lag_waits{0};
+
+	static u64 NowNs()
+	{
+		timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		return static_cast<u64>(ts.tv_sec) * 1000000000ull + static_cast<u64>(ts.tv_nsec);
+	}
+
+	static void* Run(void*)
+	{
+		PS4ThreadAffinity::PinCurrentThread("SPU2", 0);
+		t_mixer = true;
+		u64 done = s_done.load(std::memory_order_acquire);
+		u32 idle = 0;
+		while (s_running.load(std::memory_order_acquire))
+		{
+			const u64 target = s_target.load(std::memory_order_acquire);
+			if (target != done)
+			{
+				const u64 start = NowNs();
+				TimeUpdateMix(target);
+				s_stat_mix_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
+				done = target;
+				s_done.store(done, std::memory_order_release);
+				idle = 0;
+			}
+			else if (++idle < 65536)
+				_mm_pause();
+			else
+			{
+				// Core 0 is otherwise unused by the emulator: keep polling, but let
+				// any other runnable thread on this core go first.
+				sched_yield();
+				idle = 0;
+			}
+		}
+		return nullptr;
+	}
+
+	// Spins until the mixer has reached `cycle`; the mixer never stops while running.
+	static bool Reached(u64 cycle)
+	{
+		return static_cast<s64>(s_done.load(std::memory_order_acquire) - cycle) >= 0;
+	}
+
+	static void WaitDone(u64 cycle, bool lag_wait)
+	{
+		if (Reached(cycle))
+			return;
+		const u64 start = NowNs();
+		while (!Reached(cycle))
+			_mm_pause();
+		s_stat_wait_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
+		if (lag_wait)
+			s_stat_lag_waits.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	void Start(u64 start_cycle)
+	{
+		Stop();
+		if (access("/data/PS4SX2/vm-no-spu2-thread", F_OK) == 0)
+		{
+			ProbeLog("SPU2 thread: disabled by /data/PS4SX2/vm-no-spu2-thread (inline mixing)\n");
+			return;
+		}
+		s_target.store(start_cycle, std::memory_order_relaxed);
+		s_done.store(start_cycle, std::memory_order_relaxed);
+		s_deferred.store(0, std::memory_order_relaxed);
+		s_running.store(true, std::memory_order_release);
+		const int result = pthread_create(&s_thread, nullptr, Run, nullptr);
+		if (result != 0)
+		{
+			s_running.store(false, std::memory_order_release);
+			ProbeLog("SPU2 thread: not started (%d); inline mixing\n", result);
+			return;
+		}
+		s_enabled.store(true, std::memory_order_release);
+		ProbeLog("SPU2 thread: started on core 0 (max lag %llu IOP cycles)\n", static_cast<unsigned long long>(kMaxLagCycles));
+	}
+
+	void Stop()
+	{
+		if (!s_enabled.load(std::memory_order_acquire))
+			return;
+		Drain();
+		s_running.store(false, std::memory_order_release);
+		pthread_join(s_thread, nullptr);
+		s_enabled.store(false, std::memory_order_release);
+		FlushDeferred();
+		ProbeLog("SPU2 thread: stopped\n");
+	}
+
+	bool Enabled()
+	{
+		return s_enabled.load(std::memory_order_relaxed);
+	}
+
+	void Advance(u64 cycle)
+	{
+		// IOP cycles only move forward; ignore stale values (the mixer itself also
+		// ignores small backward jumps, as TimeUpdate always did).
+		if (static_cast<s64>(cycle - s_target.load(std::memory_order_relaxed)) <= 0)
+			return;
+		s_target.store(cycle, std::memory_order_release);
+		const u64 done = s_done.load(std::memory_order_acquire);
+		if (cycle - done > kMaxLagCycles)
+		{
+			// Keep the lag bounded: wait for the mixer to reach this point.
+			WaitDone(cycle, true);
+		}
+	}
+
+	void SyncTo(u64 cycle)
+	{
+		s_stat_syncs.fetch_add(1, std::memory_order_relaxed);
+		u64 target = s_target.load(std::memory_order_relaxed);
+		if (Reached(target))
+		{
+			// The mixer is idle and caught up, so lClocks is stable. If no whole
+			// sample lies between lClocks and `cycle` (or the clock went back a
+			// little, which TimeUpdate ignores), mixing to `cycle` would do
+			// nothing: the SPU2 state is already exact, no round trip needed.
+			const u32 pending = static_cast<u32>(cycle - lClocks);
+			if (pending < TickInterval || pending > static_cast<u32>(-15))
+			{
+				s_stat_sync_noops.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+		}
+		if (static_cast<s64>(cycle - target) > 0)
+		{
+			target = cycle;
+			s_target.store(target, std::memory_order_release);
+		}
+		if (!Reached(target))
+			s_stat_sync_waits.fetch_add(1, std::memory_order_relaxed);
+		WaitDone(target, false);
+	}
+
+	void NoteRead(u32 rmem, u16 value)
+	{
+		s_stat_reads.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	void CountWrite()
+	{
+		s_stat_writes.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	void Drain()
+	{
+		if (!s_enabled.load(std::memory_order_relaxed) || t_mixer)
+			return;
+		WaitDone(s_target.load(std::memory_order_relaxed), false);
+	}
+
+	void FlushDeferred()
+	{
+		if (t_mixer)
+			return;
+		const u32 what = s_deferred.exchange(0, std::memory_order_acq_rel);
+		if (!what)
+			return;
+		if (what & static_cast<u32>(Deferred::Irq))
+			spu2Irq();
+		if (what & static_cast<u32>(Deferred::Dma4))
+			spu2DMA4Irq();
+		if (what & static_cast<u32>(Deferred::Dma7))
+			spu2DMA7Irq();
+	}
+
+	bool DeferIfMixer(Deferred what)
+	{
+		if (!t_mixer)
+			return false;
+		s_deferred.fetch_or(static_cast<u32>(what), std::memory_order_acq_rel);
+		return true;
+	}
+
+	void LogStats(double interval_s)
+	{
+		if (interval_s <= 0.0)
+			return;
+		const double per_s = 1.0 / interval_s;
+		ProbeLog("SPU2 thread: enabled=%d mix_ms_per_s=%.1f ee_wait_ms_per_s=%.1f syncs_per_s=%.0f (noop=%.0f waited=%.0f) reg_reads_per_s=%.0f reg_writes_per_s=%.0f lag_waits_per_s=%.0f\n",
+			s_enabled.load(std::memory_order_relaxed) ? 1 : 0,
+			s_stat_mix_ns.exchange(0, std::memory_order_relaxed) / 1e6 * per_s,
+			s_stat_wait_ns.exchange(0, std::memory_order_relaxed) / 1e6 * per_s,
+			s_stat_syncs.exchange(0, std::memory_order_relaxed) * per_s,
+			s_stat_sync_noops.exchange(0, std::memory_order_relaxed) * per_s,
+			s_stat_sync_waits.exchange(0, std::memory_order_relaxed) * per_s,
+			s_stat_reads.exchange(0, std::memory_order_relaxed) * per_s,
+			s_stat_writes.exchange(0, std::memory_order_relaxed) * per_s,
+			s_stat_lag_waits.exchange(0, std::memory_order_relaxed) * per_s);
+	}
+} // namespace SPU2Thread
+#endif
 
 __forceinline void UpdateSpdifMode()
 {

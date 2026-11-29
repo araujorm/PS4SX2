@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "SPU2/SPU2ThreadPS4.h"
 #include "R3000A.h"
 #include "Common.h"
 #include "SPU2/spu2.h"
@@ -72,6 +73,10 @@ int psxDma4Interrupt()
 
 void spu2DMA4Irq()
 {
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	if (SPU2Thread::DeferIfMixer(SPU2Thread::Deferred::Dma4))
+		return;
+#endif
 #ifdef SPU2IRQTEST
 	Console.Warning("spu2DMA4Irq()");
 #endif
@@ -100,6 +105,10 @@ int psxDma7Interrupt()
 
 void spu2DMA7Irq()
 {
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	if (SPU2Thread::DeferIfMixer(SPU2Thread::Deferred::Dma7))
+		return;
+#endif
 #ifdef SPU2IRQTEST
 	Console.Warning("spu2DMA7Irq()");
 #endif

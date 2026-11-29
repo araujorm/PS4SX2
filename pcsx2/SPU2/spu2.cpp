@@ -5,6 +5,7 @@
 #include "SPU2/defs.h"
 #include "SPU2/Debug.h"
 #include "SPU2/Dma.h"
+#include "SPU2/SPU2ThreadPS4.h"
 #include "Host/AudioStream.h"
 #include "Host.h"
 #include "GS/GSCapture.h"
@@ -67,6 +68,9 @@ void SPU2writeDMA4Mem(u16* pMem, u32 size) // size now in 16bit units
 
 void SPU2interruptDMA4()
 {
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	SPU2Thread::Drain();
+#endif
 	SPU2::FileLog("[%10d] SPU2 interruptDMA4\n", Cycles);
 	if (Cores[0].DmaMode)
 		Cores[0].Regs.STATX |= 0x80;
@@ -76,6 +80,9 @@ void SPU2interruptDMA4()
 
 void SPU2interruptDMA7()
 {
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	SPU2Thread::Drain();
+#endif
 	SPU2::FileLog("[%10d] SPU2 interruptDMA7\n", Cycles);
 	if (Cores[1].DmaMode)
 		Cores[1].Regs.STATX |= 0x80;
@@ -135,6 +142,9 @@ void SPU2::CreateOutputStream()
 
 void SPU2::UpdateSampleRate()
 {
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	SPU2Thread::Drain();
+#endif
 	if (s_output_stream && s_output_stream->GetSampleRate() == GetConsoleSampleRate())
 		return;
 
@@ -212,6 +222,9 @@ void SPU2::SaveOutputVolume()
 
 void SPU2::SetOutputPaused(bool paused)
 {
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	SPU2Thread::Drain();
+#endif
 	s_output_stream->SetPaused(paused);
 }
 
@@ -252,14 +265,26 @@ void SPU2::InternalReset(bool psxmode)
 
 void SPU2::Reset(bool psxmode)
 {
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	// Reset rewrites state the mixer thread uses: stop it, then start it again.
+	const bool mixer_thread = SPU2Thread::Enabled();
+	SPU2Thread::Stop();
+#endif
 	InternalReset(psxmode);
 	UpdateSampleRate();
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	if (mixer_thread)
+		SPU2Thread::Start(lClocks);
+#endif
 }
 
 void SPU2::OnTargetSpeedChanged()
 {
 	if (!s_output_stream)
 		return;
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	SPU2Thread::Drain();
+#endif
 
 	if (!s_output_stream->IsStretchEnabled())
 	{
@@ -308,6 +333,10 @@ bool SPU2::Open()
 	WaveDump::Open();
 #endif
 
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	SPU2Thread::Start(lClocks);
+#endif
+
 	return true;
 }
 
@@ -315,6 +344,9 @@ void SPU2::Close()
 {
 	FileLog("[%10d] SPU2 Close\n", Cycles);
 
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	SPU2Thread::Stop();
+#endif
 	s_output_stream.reset();
 
 #ifdef PCSX2_DEVBUILD
@@ -383,6 +415,16 @@ void SPU2::CheckForConfigChanges(const Pcsx2Config& old_config)
 
 void SPU2async()
 {
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	// Fast path: let the mixer thread advance and keep going. While a SPU2 DMA
+	// is in progress its progress check needs exact SPU2 state, so sync instead.
+	if (SPU2Thread::Enabled() && Cores[0].DMAICounter <= 0 && Cores[1].DMAICounter <= 0)
+	{
+		SPU2Thread::Advance(psxRegs.cycle);
+		SPU2Thread::FlushDeferred();
+		return;
+	}
+#endif
 	TimeUpdate(psxRegs.cycle);
 }
 
@@ -401,6 +443,9 @@ u16 SPU2read(u32 rmem)
 
 	if (omem == 0x1f9001AC)
 	{
+#if defined(PCSX2_PS4_SPU2_THREAD)
+		SPU2Thread::Drain();
+#endif
 		Cores[core].ActiveTSA = Cores[core].TSA;
 		for (int i = 0; i < 2; i++)
 		{
@@ -435,6 +480,9 @@ u16 SPU2read(u32 rmem)
 		}
 	}
 
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	SPU2Thread::NoteRead(rmem, ret);
+#endif
 	return ret;
 }
 
@@ -444,6 +492,9 @@ void SPU2write(u32 rmem, u16 value)
 	// If the SPU2 isn't in in sync with the IOP, samples can end up playing at rather
 	// incorrect pitches and loop lengths.
 
+#if defined(PCSX2_PS4_SPU2_THREAD)
+	SPU2Thread::CountWrite();
+#endif
 	TimeUpdate(psxRegs.cycle);
 
 	if (rmem >> 16 == 0x1f80)
@@ -485,8 +536,24 @@ s32 SPU2freeze(FreezeAction mode, freezeData* data)
 	switch (mode)
 	{
 		case FreezeAction::Load:
+		{
+#if defined(PCSX2_PS4_SPU2_THREAD)
+			// Loading replaces all SPU2 state, lClocks included: restart the mixer thread.
+			const bool mixer_thread = SPU2Thread::Enabled();
+			SPU2Thread::Stop();
+			const s32 result = SPU2Savestate::ThawIt(spud);
+			if (mixer_thread)
+				SPU2Thread::Start(lClocks);
+			return result;
+#else
 			return SPU2Savestate::ThawIt(spud);
+#endif
+		}
 		case FreezeAction::Save:
+#if defined(PCSX2_PS4_SPU2_THREAD)
+			SPU2Thread::Drain();
+			SPU2Thread::FlushDeferred();
+#endif
 			return SPU2Savestate::FreezeIt(spud);
 
 			jNO_DEFAULT;

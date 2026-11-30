@@ -30,6 +30,8 @@
 extern std::atomic<u64> g_ps4_spu2_ticks, g_ps4_usb_ticks;
 extern unsigned long long g_ps4_iop_exec_ticks, g_ps4_iop_event_ticks, g_ps4_iop_runs, g_ps4_iop_idle_skips;
 extern u32 g_ps4_iop_pc_runs[131072];
+extern u64 g_orbis_eret_skips;
+extern u64 g_orbis_eret_block[4];
 extern unsigned long long g_orbis_ee_waitvu_ticks, g_orbis_ee_vuring_ticks;
 extern unsigned long long g_orbis_ee_waitgs_ticks, g_orbis_ee_stall_ticks, g_orbis_ee_vsyncq_ticks;
 extern unsigned long long g_orbis_ee_throttle_ticks;
@@ -453,6 +455,20 @@ void Host::OnPerformanceMetricsUpdated()
 		ProbeLog("EE idle-yield fast-forward: skips_per_s=%.0f skipped_ee_cycles_per_s=%.0f\n",
 			g_ps4_yield_skips.exchange(0, std::memory_order_relaxed) * per_s,
 			g_ps4_yield_skipped_cycles.exchange(0, std::memory_order_relaxed) * per_s);
+		{
+			static u64 skips_last, block_last[4];
+			double blk[4];
+			for (int i = 0; i < 4; i++)
+			{
+				blk[i] = static_cast<double>(g_orbis_eret_block[i] - block_last[i]) * per_s;
+				block_last[i] = g_orbis_eret_block[i];
+			}
+			const double skips = static_cast<double>(g_orbis_eret_skips - skips_last) * per_s;
+			skips_last = g_orbis_eret_skips;
+			if (skips + blk[0] + blk[1] + blk[2] + blk[3] > 0)
+				ProbeLog("EE ERET event tests skipped_per_s=%.0f kept_by: intc=%.0f dmac=%.0f timer=%.0f vu0=%.0f\n",
+					skips, blk[0], blk[1], blk[2], blk[3]);
+		}
 		ProbeLog("EE intc-spin fast-forward: skips_per_s=%.0f skipped_ee_cycles_per_s=%.0f\n",
 			g_ps4_intc_spin_skips.exchange(0, std::memory_order_relaxed) * per_s,
 			g_ps4_intc_spin_skipped_cycles.exchange(0, std::memory_order_relaxed) * per_s);

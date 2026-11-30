@@ -7,9 +7,16 @@
 #include "common/Pcsx2Defs.h"
 
 #include <atomic>
+#include <cstring>
+#include <unistd.h>
 
-bool OrbisFlag(const char*)
+// Only the HW draw profiler (GSRendererHW.cpp [hwprof]/[drawsec]/[drawgap] lines on stdout,
+// read once at the first draw) is wired up, through /data/PS4SX2/vm-drawprof. Every other
+// PS5 flag stays off.
+bool OrbisFlag(const char* name)
 {
+	if (name && std::strcmp(name, "drawprof") == 0)
+		return access("/data/PS4SX2/vm-drawprof", F_OK) == 0;
 	return false;
 }
 

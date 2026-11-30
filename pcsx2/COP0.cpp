@@ -684,7 +684,19 @@ cpuRegs.PERF.n.pccr, cpuRegs.PERF.n.pcr0, cpuRegs.PERF.n.pcr1, _Imm_ & 0x3F);*/
 		{
 			const bool intc = (psHu32(INTC_STAT) & psHu32(INTC_MASK)) != 0;
 			const bool dmac = (psHu16(0xe012) & psHu16(0xe010)) != 0 || (psHu16(0xe010) & 0x8000) != 0;
+#if defined(PCSX2_PS4_VM_BOOT)
+			// PS4 (vm-eret-fast): the COP0 timer keeps the event test only when its interrupt is
+			// due now or before the next scheduled event test (_cpuTestTIMR takes it within 1000
+			// cycles of Compare), not whenever it is enabled: Dog's Life's menus keep it enabled.
+			const u32 count_now = cpuRegs.CP0.n.Count + static_cast<u32>(cpuRegs.cycle - cpuRegs.lastCOP0Cycle);
+			const u32 compare = cpuRegs.CP0.n.Compare;
+			const u64 to_next = cpuRegs.nextEventCycle > cpuRegs.cycle ? cpuRegs.nextEventCycle - cpuRegs.cycle : 0;
+			const bool timer = (cpuRegs.CP0.n.Status.val & 0x8000) != 0 &&
+				((count_now >= compare && count_now < compare + 1000) ||
+					(compare > count_now && static_cast<u64>(compare - count_now) <= to_next));
+#else
 			const bool timer = (cpuRegs.CP0.n.Status.val & 0x8000) != 0;
+#endif
 			const bool vu0 = (VU0.VI[REG_VPU_STAT].UL & 1) != 0;
 			g_orbis_eret_block[0] += intc;
 			g_orbis_eret_block[1] += dmac;

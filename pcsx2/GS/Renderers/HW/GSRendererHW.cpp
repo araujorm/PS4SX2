@@ -2783,6 +2783,7 @@ unsigned long long g_orbis_mark[5], g_orbis_draw_t0, g_orbis_m2[6], g_orbis_d[5]
 // four lines printed and flushed from the GS thread every 20,000 draws: ~1-2% of the GS thread in
 // vk-285-84's Shadow of the Colossus profile) only runs with the flag file flags/drawprof, read once.
 extern bool OrbisFlag(const char* name);
+extern void ProbeLog(const char* format, ...);
 static bool s_orbis_drawprof = false, s_orbis_drawprof_read = false;
 static bool s_orbis_decal_modulate = false; // vk-285-118 (AI-assisted): the switch decal_modulate (EmulateTextureSampler), read with drawprof
 static inline void OrbisDrawProfRead()
@@ -2792,6 +2793,7 @@ static inline void OrbisDrawProfRead()
 	{
 		s_orbis_drawprof_read = true;
 		s_orbis_drawprof = OrbisFlag("drawprof");
+		ProbeLog("GS draw profiler (vm-drawprof): %s\n", s_orbis_drawprof ? "on" : "off");
 		s_orbis_decal_modulate = OrbisFlag("decal_modulate"); // vk-285-118
 	}
 }
@@ -2889,22 +2891,21 @@ struct OrbisHwDrawTimer
 		if (orbis_dt > 1596000ull) ++g_orbis_draw_slow;
 		if ((++g_orbis_hwdraw_n % 20000) == 0)
 		{
-			printf("[hwprof] draws=%llu hwdraw_us=%.1f renderhw_us=%.1f (renderhw calls=%llu) pcsx2_only_us=%.1f\n",
+			ProbeLog("[hwprof] draws=%llu hwdraw_us=%.1f renderhw_us=%.1f (renderhw calls=%llu) pcsx2_only_us=%.1f\n",
 				g_orbis_hwdraw_n, g_orbis_hwdraw_ticks / 1596.0 / 20000.0,
 				g_orbis_renderhw_n ? g_orbis_renderhw_ticks / 1596.0 / (double)g_orbis_renderhw_n : 0.0, g_orbis_renderhw_n,
 				(g_orbis_hwdraw_ticks - g_orbis_renderhw_ticks) / 1596.0 / 20000.0);
-			fflush(stdout);
-			printf("[drawsec] us/draw: lookup_src=%.1f lookup_rt=%.1f lookup_ds=%.1f texminmax=%.1f drawprims=%.1f\n",
+			ProbeLog("[drawsec] us/draw: lookup_src=%.1f lookup_rt=%.1f lookup_ds=%.1f texminmax=%.1f drawprims=%.1f\n",
 				g_orbis_sec[0] / 1596.0 / 20000.0, g_orbis_sec[1] / 1596.0 / 20000.0, g_orbis_sec[2] / 1596.0 / 20000.0,
 				g_orbis_sec[3] / 1596.0 / 20000.0, g_orbis_sec[4] / 1596.0 / 20000.0);
-			printf("[readprof] reads=%llu read_us/draw=%.1f read_avg_us=%.1f | draw_max_ms=%.2f draws_over_1ms=%llu\n",
+			ProbeLog("[readprof] reads=%llu read_us/draw=%.1f read_avg_us=%.1f | draw_max_ms=%.2f draws_over_1ms=%llu\n",
 				g_orbis_read_n, g_orbis_read_ticks / 1596.0 / 20000.0,
 				g_orbis_read_n ? g_orbis_read_ticks / 1596.0 / (double)g_orbis_read_n : 0.0,
 				g_orbis_draw_max / 1596000.0, g_orbis_draw_slow);
 			g_orbis_read_ticks = g_orbis_read_n = g_orbis_draw_max = g_orbis_draw_slow = 0;
 			{
 				const double gn = g_orbis_gap_n ? (double)g_orbis_gap_n : 1.0;
-				printf("[drawgap] full=%llu us: prefix=%.1f pre_src=%.1f src_to_rt=%.1f rt_to_prims=%.1f tail=%.1f | early=%llu early_avg_us=%.1f\n",
+				ProbeLog("[drawgap] full=%llu us: prefix=%.1f pre_src=%.1f src_to_rt=%.1f rt_to_prims=%.1f tail=%.1f | early=%llu early_avg_us=%.1f\n",
 					g_orbis_gap_n, g_orbis_gap[0] / 1596.0 / gn, g_orbis_gap[1] / 1596.0 / gn, g_orbis_gap[2] / 1596.0 / gn,
 					g_orbis_gap[3] / 1596.0 / gn, g_orbis_gap[4] / 1596.0 / gn, g_orbis_early_n,
 					g_orbis_early_n ? g_orbis_early_ticks / 1596.0 / (double)g_orbis_early_n : 0.0);

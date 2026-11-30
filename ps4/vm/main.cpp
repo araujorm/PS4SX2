@@ -70,6 +70,7 @@ extern bool g_ps4_vtlb_bulk_register_cache;
 extern bool g_ps4_skip_smc_checks;
 extern bool g_ps4_readback_lag, g_ps4_intc_spin_skip, g_ps4_iop_idle_skip;
 void PS4ReadbackLagInvalidate();
+extern std::atomic<int> g_orbis_eret_fast;
 extern bool g_ps4_bytecopy_fusion;
 extern std::atomic<int> g_orbis_waitloop_ext;
 extern u64 g_ps4_vtlb_cached_quad_reads, g_ps4_vtlb_cached_writes;
@@ -543,6 +544,14 @@ void VMHostPoll()
 			{
 				g_ps4_intc_spin_skip = spin;
 				ProbeLog("EE EnableIntc/DisableIntc spin skip: %s (switched while running)\n", spin ? "on" : "off");
+			}
+			{
+				const int eret = access("/data/PS4SX2/vm-eret-fast", F_OK) == 0 ? 1 : 0;
+				if (eret != g_orbis_eret_fast.load(std::memory_order_relaxed))
+				{
+					g_orbis_eret_fast.store(eret, std::memory_order_relaxed);
+					ProbeLog("EE ERET without event test when nothing is pending: %s (switched while running)\n", eret ? "on" : "off");
+				}
 			}
 			const bool idle = access("/data/PS4SX2/vm-iop-idle-skip", F_OK) == 0;
 			if (idle != g_ps4_iop_idle_skip)

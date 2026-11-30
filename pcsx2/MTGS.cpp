@@ -387,6 +387,7 @@ namespace
 		u32 generation;           // copies from an older generation are stale
 		u32 last_vsync;           // g_FrameCount at the last download of this area
 		u32 streak;               // downloads in a row, each within kPS4LagMaxVsyncGap of the last
+		u32 multi_until;          // g_FrameCount until which this area stays exact (read twice in a vsync)
 		std::mutex lock;          // guards front (EE reads, GS swaps)
 		std::vector<u8> front;    // latest completed download
 		std::vector<u8> back;     // GS thread only
@@ -404,6 +405,10 @@ namespace
 	// picture 4 times within a few frames, and late copies left it black.
 	constexpr u32 kPS4LagMaxVsyncGap = 8;
 	constexpr u32 kPS4LagMinStreak = 16;
+	// An area downloaded twice within one vsync holds different pictures in turn (Dog's Life's
+	// book menu draws each page in the same 256x256 buffer and reads it back): the latest copy
+	// would be the other page's, so such an area stays exact for this many vsyncs.
+	constexpr u32 kPS4LagMultiHoldVsyncs = 50;
 }
 
 // Every GS->EE download by area (boot log, HostVM.cpp): the first 16 distinct areas seen,
@@ -471,10 +476,13 @@ void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 			const u32 now = g_FrameCount;
 			if (entry)
 			{
+				if (entry->last_vsync == now)
+					entry->multi_until = now + kPS4LagMultiHoldVsyncs;
 				entry->streak = (now - entry->last_vsync) <= kPS4LagMaxVsyncGap ? entry->streak + 1 : 0;
 				entry->last_vsync = now;
 			}
-			if (entry && (entry->generation != s_ps4_lag_generation || entry->streak < kPS4LagMinStreak))
+			if (entry && (entry->generation != s_ps4_lag_generation || entry->streak < kPS4LagMinStreak ||
+							 static_cast<s32>(entry->multi_until - now) > 0))
 			{
 				// Stale after a load/reset, or not yet downloaded every frame: exact download,
 				// then refresh this copy. WaitGS also runs any refresh of this copy still
@@ -518,6 +526,7 @@ void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 				e.generation = s_ps4_lag_generation;
 				e.last_vsync = now;
 				e.streak = 0;
+				e.multi_until = 0;
 				e.front.assign(mem, mem + static_cast<size_t>(qwc) * 16);
 			}
 			return;
